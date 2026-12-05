@@ -26,28 +26,35 @@ It works with Chrome, Chromium, Edge, and Firefox without an intermediary server
 - No role labels in Markdown: the card marks the question and everything else is plain text, so `User`, `ChatGPT` and `Thinking` are never written out. When thinking summaries are kept, they read as ordinary text opened by their total duration line.
 - User messages are displayed as a bold, left-aligned one-cell card sized to the text rather than to the page. With **Markdown with HTML elements** the card is a self-contained `<table>` block with a pale blue background and no borders, and the whole message goes inside the cell: sent images, attachments, pasted code and pasted tables included, in their original order and at any length. It is the only form that can guarantee the colour and the alignment, since a Markdown table's header cell inherits whatever the viewer's theme puts on `th`. With **Pure Markdown only** the card is a single-row table whose header cell is shaded by the viewer's own header style; multi-line questions stay in that one cell, with `<br>` line breaks, and images, attachments, code and tables follow it. A message with no sentence at all still gets one: an image or an attachment sent without a comment moves into the card, and a message holding nothing but pasted code or a pasted table is preceded by an empty card. Every user message is therefore a card in both flavors.
 
-## Quick installation
+## Installation
 
-Ready-to-load builds are generated in `dist/` by the build script:
+### Official stores
+
+- [Firefox Add-ons](https://addons.mozilla.org/fr/firefox/addon/chatgpt-markdown-export/) for Firefox and Firefox for Android.
+- [Chrome Web Store](https://chromewebstore.google.com/detail/chatgpt-markdown-export/kmmgdkpbllihaijjclhpdbcjjkeebieo) for Chrome.
+
+### Manual installation
+
+Download the ZIP for your browser from the [latest GitHub release](https://github.com/thekester/chatgpt-export/releases/latest) and extract it. To build the browser folders in `dist/` from source, run:
 
 ```bash
 python build.py
 ```
 
-The script creates builds for Chrome, Chromium, Edge, and Firefox. Each build also includes a versioned ZIP archive such as `chatgpt-export-chrome-0.6.15.zip`.
+The script creates a ready-to-load folder and a versioned ZIP archive for Chrome, Chromium, Edge, and Firefox.
 
-### Chrome, Chromium, and Edge
+#### Chrome, Chromium, and Edge
 
 1. Open `chrome://extensions` or `edge://extensions`.
 2. Enable **Developer mode**.
 3. Click **Load unpacked**.
-4. Select the matching folder in `dist/`.
+4. Select the folder containing `manifest.json` for your browser.
 
-### Firefox
+#### Firefox desktop
 
 1. Open `about:debugging#/runtime/this-firefox`.
 2. Click **Load Temporary Add-on**.
-3. Select `dist/firefox/manifest.json` or the Firefox archive.
+3. Select `manifest.json` in the Firefox build folder.
 
 Firefox uses `background.scripts`, while Chromium-based browsers use `background.service_worker`. `build.py` adapts the manifest automatically for each browser.
 
