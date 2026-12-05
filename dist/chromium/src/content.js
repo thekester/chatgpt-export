@@ -260,6 +260,7 @@
 
   async function fetchBytes(url, accountId = null) {
     const u = new URL(url, location.origin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('Unsupported asset URL protocol');
     if (u.origin === location.origin) {
       const res = await authFetch(u.href, 0, accountId);
       return {type:res.headers.get('content-type')||'', bytes:new Uint8Array(await res.arrayBuffer())};
@@ -371,10 +372,10 @@
         files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name)}); target=name; break;
       } catch(e) { checkCancelled(); }
       if (!target) {
-        target=img.candidates.find(c=>!c.startsWith('asset:') && CGX.isArchiveSafeUrl(c)) || '#image-non-recuperee';
+        target=img.candidates.find(c=>CGX.isArchiveSafeUrl(c,true)) || '#image-non-recuperee';
         if(enabled) failed++;
       }
-      map.set(img.ph,target);
+      map.set(img.ph,CGX.stripUrlTracking(target));
       if(onProgress) onProgress(i+1,ctx.images.length);
     }
     return {map,files,failed};
@@ -402,13 +403,20 @@
         target=f.candidates.find(c=>/^https?:/.test(c) && CGX.isArchiveSafeUrl(c)) || f.candidates.find(c=>c.startsWith('sandbox:')) || '#file-not-downloaded';
         if(enabled) failed++;
       }
-      map.set(f.ph,target);
+      map.set(f.ph,CGX.stripUrlTracking(target));
       if(onProgress) onProgress(i+1,ctx.files.length);
     }
     return {map,files,failed};
   }
 
-  const fill=(text,map)=>text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>map.get(ph)||'#');
+  function fill(text,map,html=false) {
+    return text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>{
+      const target=map.get(ph)||'#';
+      if (html) return CGX.isSafeExportUrl(target) ? CGX.escapeHtml(target) : '#';
+      // Markdown question cards also put asset URLs into quoted HTML attributes.
+      return target.replace(/["<>]/g,c=>encodeURIComponent(c));
+    });
+  }
 
   async function localizeEmbeddedImages(documents, prefix, enabled, accountId, onProgress=null) {
     if (!enabled) return {documents,files:[],failed:0};
@@ -418,6 +426,7 @@
         try {
           const doc = new DOMParser().parseFromString(d.content, 'text/html');
           for (const el of doc.querySelectorAll('img[src]')) if (/^https?:/i.test(el.getAttribute('src')||'') && CGX.isArchiveSafeUrl(el.getAttribute('src')||'')) urls.add(el.getAttribute('src'));
+          continue;
         } catch(_) {}
       }
       for (const m of d.content.matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+(?:\([^)]*\)[^\s)]*)?)\)/g)) if (CGX.isArchiveSafeUrl(m[1])) urls.add(m[1]);
@@ -434,7 +443,9 @@
       } catch(e) { checkCancelled(); failed++; }
       if(onProgress) onProgress(repl.size+failed,urls.size);
     }
-    return {documents:documents.map(d=>({...d,content:[...repl].reduce((s,[a,b])=>s.split(a).join(b),d.content)})),files,failed};
+    const replacements = new Map(repl);
+    for (const [url, path] of repl) replacements.set(CGX.escapeHtml(url), path);
+    return {documents:documents.map(d=>({...d,content:[...replacements].reduce((s,[a,b])=>s.split(a).join(b),d.content)})),files,failed};
   }
 
   const plainSearch = (turns) => turns.map(t => t.md.join('\n')).join('\n').replace(/[`*_>#\[\]()|]/g,' ').replace(/\s+/g,' ').trim();
@@ -496,12 +507,12 @@
     const folderName = prefix ? prefix.replace(/\/+$/,'').split('/').pop() : base;
     const mainName = folderName || base;
     if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${mainName}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown(conv,currentTurns,opts),allMap))});
-    if(opts.html) docs.push({name:`${prefix}${mainName}.html`,content:fill(CGX.toHtml(conv,currentTurns),allMap)});
+    if(opts.html) docs.push({name:`${prefix}${mainName}.html`,content:fill(CGX.toHtml(conv,currentTurns),allMap,true)});
     for (const b of branchData) {
       checkCancelled();
       const stem=`branches/branch-${String(b.n).padStart(3,'0')}-${String(b.nodeId).slice(0,8)}`;
       if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${stem}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns,opts),allMap))});
-      if(opts.html) docs.push({name:`${prefix}${stem}.html`,content:fill(CGX.toHtml({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns),allMap)});
+      if(opts.html) docs.push({name:`${prefix}${stem}.html`,content:fill(CGX.toHtml({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns),allMap,true)});
     }
     report(78,'Localizing embedded images…');
     const localized=await localizeEmbeddedImages(docs,prefix,opts.images||opts.embeddedMd,accountId,(done,total)=>{

@@ -12,12 +12,37 @@
   const mdLabel = (s) => String(s ?? "").replace(/([\[\]|\\])/g, "\\$1").replace(/\s+/g, " ").trim();
   const mdUrl = (u) => String(u ?? "").replace(/[\s()<>]/g, (c) => encodeURIComponent(c));
 
+  function isSafeExportUrl(url, image = false) {
+    if (typeof url !== "string" || /[\u0000-\u001f\u007f\\]/.test(url)) return false;
+    const value = url.trim();
+    if (/^https?:\/\//i.test(value)) {
+      try {
+        return Boolean(new URL(value).hostname);
+      } catch {
+        return false;
+      }
+    }
+    if (!image && /^(?:mailto|tel):/i.test(value)) return true;
+    if (!value || value.startsWith("//")) return false;
+
+    // A relative URL has no scheme before its first path, query, or fragment
+    // delimiter. Reject entity and percent-encoded scheme delimiters there too.
+    const first = value.split(/[/?#]/, 1)[0];
+    return !/[:&]|%(?:25)*(?:26|2f|3a|5c)/i.test(first);
+  }
+
   // Raw HTML that may be present in a response is displayed, never interpreted.
   markedLib.use({
     gfm: true,
     renderer: {
       html(t) {
         return esc(typeof t === "string" ? t : (t && t.text) || "");
+      },
+      link(href, _title, text) {
+        return isSafeExportUrl(href) ? false : text;
+      },
+      image(href, _title, text) {
+        return isSafeExportUrl(href, true) ? false : text;
       },
     },
   });
@@ -48,9 +73,10 @@
     }
   }
 
-  function isArchiveSafeUrl(url) {
-    const value = String(url || "").trim();
-    if (!/^https?:\/\//i.test(value)) return true; // local/sandbox paths are handled elsewhere
+  function isArchiveSafeUrl(url, image = false) {
+    if (!isSafeExportUrl(url, image)) return false;
+    const value = url.trim();
+    if (!/^https?:\/\//i.test(value)) return true;
     if (value.length > MAX_ARCHIVE_URL_LENGTH) return false;
     return !isTemporaryOpenAIUrl(value);
   }
@@ -61,6 +87,46 @@
     // removed. A hostname/URL label is only noise once the href is gone.
     if (!text || /^https?:\/\//i.test(text) || /^(?:www\.)?[a-z0-9.-]+\.[a-z]{2,}(?:\/.*)?$/i.test(text)) return "";
     return text;
+  }
+
+  // Keep the original encoding of query parameters that are part of the link.
+  function stripUrlTracking(url) {
+    if (typeof url !== "string" || !/^(?:https?:\/\/|www\.)/i.test(url)) return url;
+    const start = url.indexOf("?");
+    const hash = url.indexOf("#");
+    if (start < 0 || (hash >= 0 && hash < start)) return url;
+
+    const end = hash < 0 ? url.length : hash;
+    const parameters = url.slice(start + 1, end).split(/(?=&)/);
+    const separator = /^&(?:amp;)?/;
+    const kept = parameters.filter((parameter) => {
+      const query = new URLSearchParams(`?${parameter.replace(separator, "")}`);
+      return query.get("utm_source") !== "chatgpt.com" && query.get("utm-source") !== "chatgpt.com";
+    });
+    if (kept.length === parameters.length) return url;
+
+    const query = kept.join("").replace(separator, "");
+    return url.slice(0, start) + (query ? `?${query}` : "") + url.slice(end);
+  }
+
+  const fencedCode = /^ {0,3}(?<fence>`{3,}(?=[^`\n]*\n)|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\k<fence>[`~]*[ \t]*(?=\r?$)|(?![\s\S]))/;
+  const inlineCode = /(?<![`\\])(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/;
+  const htmlCode = /<(?<tag>pre|code)\b[^>]*>[\s\S]*?<\/\k<tag>\s*>/;
+  const webUrl = /(?:https?:\/\/|www\.)(?:[^\s<>()\[\]"'`\\]+|\([^()\s]*\)|\[[^\[\]\s]*\])+/;
+  const codeOrUrl = new RegExp([fencedCode, inlineCode, htmlCode, webUrl].map((pattern) => pattern.source).join("|"), "gim");
+
+  function stripLinkTracking(text) {
+    // Skip fenced blocks and inline code, where URLs may be literal examples.
+    return text.replace(codeOrUrl, (match, fence, ticks, tag, offset) => {
+      if (fence || ticks || tag) return match;
+      const bare = match.replace(/[.,:;!?*~_]+$/, "");
+      if (bare === match) return stripUrlTracking(match);
+      // Punctuation in an explicit destination is part of the URL.
+      const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+      const prefix = text.slice(lineStart, offset);
+      if (/<$|\b(?:href|src)\s*=\s*["']$|\]\(\s*$|^\s*\[[^\]]+\]:\s*$/i.test(prefix)) return stripUrlTracking(match);
+      return stripUrlTracking(bare) + match.slice(bare.length);
+    });
   }
 
   function sanitizeMarkdownLinks(text) {
@@ -80,7 +146,7 @@
       isArchiveSafeUrl(url) ? match : prefix
     );
     // Clean the common residue produced by a removed citation/widget link.
-    return out.replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+    return stripLinkTracking(out).replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
   }
 
   // Preserve simple inline diagrams in HTML while allowing only basic SVG
@@ -138,12 +204,9 @@
 
   // ---------- Reference extraction (sources, images, products) ----------
 
-  // Remove the tracking parameter added by ChatGPT (utm_source=chatgpt.com).
   function cleanUrl(url) {
     try {
-      const u = new URL(url);
-      if (u.searchParams.get("utm_source") === "chatgpt.com") u.searchParams.delete("utm_source");
-      return u.href;
+      return stripUrlTracking(new URL(url).href);
     } catch {
       return url;
     }
@@ -194,9 +257,9 @@
     const list = ref.images || ref.image_results || ref.items || [];
     let out = list
       .map((im) => {
-        if (typeof im === "string") return isArchiveSafeUrl(im) ? { candidates: [im], title: "", page: "" } : { candidates: [], title: "", page: "" };
+        if (typeof im === "string") return isArchiveSafeUrl(im, true) ? { candidates: [im], title: "", page: "" } : { candidates: [], title: "", page: "" };
         let candidates = [im.content_url, im.image_url, im.original, im.src, im.thumbnail_url, im.thumbnail].filter(
-          (u) => typeof u === "string" && isArchiveSafeUrl(u)
+          (u) => isArchiveSafeUrl(u, true)
         );
         if (!candidates.length) candidates = deepUrls(im).images;
         const page = cleanUrl(im.url || im.page_url || im.source_url || "");
@@ -215,7 +278,7 @@
       const found = deepUrls(p);
       const price = [p.price, offer.price, p.price_text].find((x) => typeof x === "string" && x) || "";
       const productUrl = cleanUrl(p.url || offer.url || found.links[0] || "");
-      const image = imgs.map(asUrl).find((u) => u && isArchiveSafeUrl(u)) || found.images[0] || null;
+      const image = imgs.map(asUrl).find((u) => isArchiveSafeUrl(u, true)) || found.images[0] || null;
       return {
         title: p.title || p.name || "Produit",
         url: isArchiveSafeUrl(productUrl) ? productUrl : "",
@@ -487,8 +550,8 @@
     let html = "", cursor = 0;
     const renderText = (chunk) => {
       if (!chunk) return "";
-      let s = esc(chunk).replace(/\*\*(.+?)\*\*/gs, "<strong>$1</strong>").replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
-      s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => `<a href="${esc(url)}">${label}</a>`);
+      let s = esc(stripLinkTracking(chunk)).replace(/\*\*(.+?)\*\*/gs, "<strong>$1</strong>").replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
+      s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => `<a href="${url}">${label}</a>`);
       return s.split(/\n{2,}/).map((paragraph) => {
         const lines = paragraph.split("\n"), parts = [];
         let bullets = [];
@@ -516,7 +579,7 @@
       else {
         const element = tag === "row" || tag === "box" ? "div" : tag === "caption" ? "p" : tag === "list" ? "ul" : tag === "list-item" ? "li" : tag === "bold" ? "strong" : tag === "italic" ? "em" : tag === "code" ? "code" : tag === "link" ? "a" : "span";
         const href = tag === "link" ? attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1] : "";
-        const safeHref = href && /^(?:https?:\/\/|mailto:|#)/i.test(href) ? ` href="${esc(href)}"` : "";
+        const safeHref = isSafeExportUrl(href) ? ` href="${esc(stripUrlTracking(href))}"` : "";
         html += `<${element}${safeHref}${stylesFor(tag, attrs) ? ` style="${stylesFor(tag, attrs)}"` : ""}>`;
         if (selfClosing) html += `</${element}>`;
       }
@@ -715,7 +778,7 @@
       if (!text || !text.trim()) return;
       if (role === "user") {
         // ChatGPT displays user messages as-is, without Markdown interpretation.
-        const t = clean(text).trim();
+        const t = stripLinkTracking(clean(text)).trim();
         mdParts.push(t);
         htmlParts.push(`<div class="plain">${esc(t)}</div>`);
       } else {
@@ -770,7 +833,7 @@
         break;
       case "reasoning_recap":
         if (!options.thinking) return null;
-        if (typeof c.content === "string" && c.content.trim()) return { kind: "thinking", text: c.content.trim(), seconds: thinkingSeconds(c.content) };
+        if (typeof c.content === "string" && c.content.trim()) return { kind: "thinking", text: stripLinkTracking(c.content.trim()), seconds: thinkingSeconds(c.content) };
         break;
       case "code":
         if (c.text) addText("```" + (c.language && c.language !== "unknown" ? c.language : "") + "\n" + c.text + "\n```");
@@ -1055,6 +1118,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 <style>${PAGE_CSS}</style>
@@ -1075,7 +1139,8 @@ ${body}
       .map((e) => {
         const meta = [e.project ? `Project: ${e.project}` : "", e.archived ? "Archived" : "", e.shared ? "Shared" : "", e.messages != null ? `${e.messages} messages` : "", e.size ? e.size : ""].filter(Boolean).join(" · ");
         const search = `${e.title || ""} ${e.project || ""} ${e.date || ""} ${meta} ${e.search || ""}`.toLowerCase();
-        return `<li data-search="${esc(search)}"><div><a href="${esc(e.href)}">${esc(e.title)}</a>${meta ? `<small>${esc(meta)}</small>` : ""}</div><span>${esc(e.date)}</span></li>`;
+        const title = isSafeExportUrl(e.href) ? `<a href="${esc(e.href)}">${esc(e.title)}</a>` : esc(e.title);
+        return `<li data-search="${esc(search)}"><div>${title}${meta ? `<small>${esc(meta)}</small>` : ""}</div><span>${esc(e.date)}</span></li>`;
       })
       .join("\n");
     return `<!doctype html>
@@ -1202,5 +1267,5 @@ footer code{overflow-wrap:anywhere}
     };
   }
 
-  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, sanitizeMarkdownLinks };
+  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, isSafeExportUrl, sanitizeMarkdownLinks, stripUrlTracking, escapeHtml: esc };
 })();

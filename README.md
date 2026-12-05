@@ -164,10 +164,12 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.59**
+Current version: **0.6.60**
+
+Version **0.6.60** fits the export popup to mobile screens, filters unsafe link and image destinations in generated HTML, and removes ChatGPT tracking parameters from exported links while preserving other parameters and fragments.
 
 Version **0.6.59** converts ChatGPT's JSX-style source links and citations into usable links in Markdown, HTML, and JEX exports. Inline SVG diagrams are preserved in HTML with a restricted element and attribute set; pure Markdown points readers to the HTML export for those diagrams.
 
-This version clarifies that pinned conversations and projects are included in the optional post-export deletion behavior; pinning does not protect them. It also clarifies the deletion sequence and warning. Visible project conversation links are scanned directly from the sidebar, including pinned projects.
+Version **0.6.58** clarifies that pinned conversations and projects are included in optional post-export deletion and explains the deletion sequence. The extension scans visible project conversation links directly from the sidebar, including pinned projects.
 
 Earlier `0.6.39` changes include removing em dashes from project text and the extension interface, shortening the manifest description to meet Chrome Web Store's 132-character limit, updating the extension icon, improving selected conversation deletion during a history scan, de-duplicating deleted conversations, and clarifying that a deletion request may take up to 10 minutes to disappear from ChatGPT history. The picker avoids dynamic `innerHTML` assignment, and Firefox minimum versions match the declared manifest capabilities.
