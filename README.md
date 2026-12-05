@@ -171,7 +171,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.60**
+Current version: **0.6.61**
+
+Version **0.6.61** preserves literal code and indentation in exports, including code inside lists, quotes, and tables. It renders supported ChatGPT bar charts as SVG in HTML and as data tables in Markdown and Joplin.
 
 Version **0.6.60** fits the export popup to mobile screens, filters unsafe link and image destinations in generated HTML, and removes ChatGPT tracking parameters from exported links while preserving other parameters and fragments.
 

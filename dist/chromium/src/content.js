@@ -330,10 +330,12 @@
         entries.push({rel,uri:dataUri(f)});
       }
       entries.sort((a,b)=>b.rel.length-a.rel.length);
+      const code=CGX.protectCode(out);
+      out=code.text;
       for(const {rel,uri} of entries){
         for(const candidate of [`../${rel}`,`./${rel}`,rel]) out=out.split(candidate).join(uri);
       }
-      return out;
+      return code.restore(out);
     }
     const title = conv && conv.title ? conv.title : 'Untitled';
     const created = joplinDate(conv && conv.create_time);
@@ -410,27 +412,30 @@
   }
 
   function fill(text,map,html=false) {
-    return text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>{
+    const code=CGX.protectCode(text,{html});
+    return code.restore(code.text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>{
       const target=map.get(ph)||'#';
       if (html) return CGX.isSafeExportUrl(target) ? CGX.escapeHtml(target) : '#';
       // Markdown question cards also put asset URLs into quoted HTML attributes.
       return target.replace(/["<>]/g,c=>encodeURIComponent(c));
-    });
+    }));
   }
 
   async function localizeEmbeddedImages(documents, prefix, enabled, accountId, onProgress=null) {
     if (!enabled) return {documents,files:[],failed:0};
     const urls=new Set();
     for (const d of documents) {
-      if (/\.html$/i.test(d.name) && typeof DOMParser !== 'undefined') {
+      const html=/\.html$/i.test(d.name);
+      if (html && typeof DOMParser !== 'undefined') {
         try {
           const doc = new DOMParser().parseFromString(d.content, 'text/html');
           for (const el of doc.querySelectorAll('img[src]')) if (/^https?:/i.test(el.getAttribute('src')||'') && CGX.isArchiveSafeUrl(el.getAttribute('src')||'')) urls.add(el.getAttribute('src'));
           continue;
         } catch(_) {}
       }
-      for (const m of d.content.matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+(?:\([^)]*\)[^\s)]*)?)\)/g)) if (CGX.isArchiveSafeUrl(m[1])) urls.add(m[1]);
-      for (const m of d.content.matchAll(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi)) if (CGX.isArchiveSafeUrl(m[1])) urls.add(m[1]);
+      const {text}=CGX.protectCode(d.content,{html});
+      for (const m of text.matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+(?:\([^)]*\)[^\s)]*)?)\)/g)) if (CGX.isArchiveSafeUrl(m[1])) urls.add(m[1]);
+      for (const m of text.matchAll(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi)) if (CGX.isArchiveSafeUrl(m[1])) urls.add(m[1]);
     }
     const repl=new Map(), files=[]; let failed=0, n=0;
     for (const url of urls) {
@@ -445,7 +450,12 @@
     }
     const replacements = new Map(repl);
     for (const [url, path] of repl) replacements.set(CGX.escapeHtml(url), path);
-    return {documents:documents.map(d=>({...d,content:[...replacements].reduce((s,[a,b])=>s.split(a).join(b),d.content)})),files,failed};
+    const localized=replacements.size ? documents.map(d=>{
+      const code=CGX.protectCode(d.content,{html:/\.html$/i.test(d.name)});
+      const content=[...replacements].reduce((s,[a,b])=>s.split(a).join(b),code.text);
+      return {...d,content:code.restore(content)};
+    }) : documents;
+    return {documents:localized,files,failed};
   }
 
   const plainSearch = (turns) => turns.map(t => t.md.join('\n')).join('\n').replace(/[`*_>#\[\]()|]/g,' ').replace(/\s+/g,' ').trim();
@@ -551,7 +561,7 @@
   }
 
   function stripFrontMatter(text) {
-    return String(text || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trimStart();
+    return String(text || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').replace(/^(?:[ \t]*\r?\n)+/, '');
   }
 
   function buildJexEntries(conversation, files, parentId='') {
@@ -560,7 +570,8 @@
     const noteId = jexId();
     const resources = [];
     const now = new Date().toISOString();
-    let body = stripFrontMatter(note.content);
+    const code = CGX.protectCode(stripFrontMatter(note.content));
+    let body = code.text;
     for (const file of files) {
       if (!/^(?:images|files)\//.test(file.name)) continue;
       const resourceId = jexId();
@@ -597,7 +608,7 @@
     const serialized = [
       title,
       '',
-      body,
+      code.restore(body),
       '',
       `id: ${noteId}`,
       `parent_id: ${parentId}`,

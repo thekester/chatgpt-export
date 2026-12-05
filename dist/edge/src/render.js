@@ -109,16 +109,156 @@
     return url.slice(0, start) + (query ? `?${query}` : "") + url.slice(end);
   }
 
-  const fencedCode = /^ {0,3}(?<fence>`{3,}(?=[^`\n]*\n)|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\k<fence>[`~]*[ \t]*(?=\r?$)|(?![\s\S]))/;
-  const inlineCode = /(?<![`\\])(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/;
   const htmlCode = /<(?<tag>pre|code)\b[^>]*>[\s\S]*?<\/\k<tag>\s*>/;
+  const codeComponent = /<CodeBlock\b([^<>]*)>([\s\S]*?)<\/CodeBlock\s*>/i;
+  const literalCodeOrComponent = new RegExp([htmlCode, codeComponent].map((pattern) => pattern.source).join("|"), "gi");
+  const literalHtmlCode = new RegExp(htmlCode.source, "gi");
   const webUrl = /(?:https?:\/\/|www\.)(?:[^\s<>()\[\]"'`\\]+|\([^()\s]*\)|\[[^\[\]\s]*\])+/;
-  const codeOrUrl = new RegExp([fencedCode, inlineCode, htmlCode, webUrl].map((pattern) => pattern.source).join("|"), "gim");
+  const webUrls = new RegExp(webUrl.source, "gi");
+
+  function placeholders(source, prefix, paragraphs = false) {
+    while (source.includes(prefix)) prefix += "X";
+    const values = [];
+    const keyPattern = `${prefix}(\\d+)Z`;
+    const pattern = new RegExp(paragraphs ? `<p>${keyPattern}</p>|${keyPattern}` : keyPattern, "g");
+    return {
+      add(value) {
+        const key = `${prefix}${values.length}Z`;
+        values.push(value);
+        return key;
+      },
+      restore(text, render = (value) => value) {
+        return text.replace(pattern, (match, index, bareIndex) => {
+          const value = values[index ?? bareIndex];
+          return value === undefined ? match : render(value);
+        });
+      },
+    };
+  }
+
+  function markdownCodeBlock(code, language = "") {
+    let length = 3;
+    for (const match of code.matchAll(/`{3,}/g)) length = Math.max(length, match[0].length + 1);
+    const fence = "`".repeat(length);
+    const syntax = typeof language === "string" && /^[\w+-]+$/.test(language) && language !== "unknown" ? language : "";
+    return `${fence}${syntax}\n${code}\n${fence}`;
+  }
+
+  // Match Marked's line ending and indentation rules while keeping source offsets.
+  function markdownOffsets(source, toSource = (offset) => offset) {
+    if (!/[\r\t]/.test(source)) return { text: source, offset: toSource };
+    const edits = [];
+    let adjustment = 0;
+    const text = source.replace(/\r\n?|^( *)(\t+)/gm, (match, spaces, tabs, offset) => {
+      const start = offset + (spaces?.length || 0);
+      const originalLength = tabs ? tabs.length : match.length;
+      const outputLength = tabs ? tabs.length * 4 : 1;
+      edits.push({ start: start + adjustment, originalLength, outputLength, tabs: Boolean(tabs) });
+      adjustment += outputLength - originalLength;
+      return tabs ? spaces + " ".repeat(outputLength) : "\n";
+    });
+    let index = 0, delta = 0;
+    return { text, offset(position) {
+      while (edits[index] && position >= edits[index].start + edits[index].outputLength) {
+        delta += edits[index].originalLength - edits[index].outputLength;
+        index++;
+      }
+      const edit = edits[index];
+      if (edit?.tabs && position >= edit.start) return toSource(edit.start + delta + Math.floor((position - edit.start) / 4));
+      return toSource(position + delta);
+    } };
+  }
+
+  // Blockquote and list tokens strip a prefix from each line of their content.
+  function containerOffsets(raw, text, toSource) {
+    const outerLines = raw.split("\n");
+    let outerStart = 0, innerStart = 0;
+    const lines = text.split("\n").map((line, index) => {
+      const outer = outerLines[index] || "";
+      const prefix = outer.endsWith(line) ? outer.length - line.length : outer.trimEnd().length - line.trimEnd().length;
+      const entry = { outerStart, innerStart, prefix, length: outer.length };
+      outerStart += outer.length + 1;
+      innerStart += line.length + 1;
+      return entry;
+    });
+    let index = 0;
+    return (position) => {
+      while (lines[index + 1]?.innerStart <= position) index++;
+      const { outerStart, innerStart, prefix, length } = lines[index];
+      const column = Math.max(0, Math.min(length, position - innerStart + prefix));
+      return toSource(outerStart + column);
+    };
+  }
+
+  function tableOffsets(source, toSource) {
+    const escapes = [];
+    const text = source.replace(/\\\|/g, (_, offset) => {
+      escapes.push(offset - escapes.length);
+      return "|";
+    });
+    let skipped = 0;
+    return { text, offset(position) {
+      while (escapes[skipped] < position) skipped++;
+      return toSource(position + skipped);
+    } };
+  }
+
+  function maskMarkdownCode(source, add, blocksOnly) {
+    const backticks = blocksOnly ? "```" : "`";
+    const indentedOrTilde = /~{3,}|^(?:[ \t]*>[ \t]?)*(?: {4}| *\t|[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]{5})/m;
+    if (!source.includes(backticks) && !indentedOrTilde.test(source)) return source;
+    let last = 0, result = "";
+    function walk(blocks, text, offset) {
+      let cursor = 0;
+      for (const block of blocks) {
+        const start = text.indexOf(block.raw, cursor);
+        if (start < 0) continue;
+        cursor = start + block.raw.length;
+        const toSource = (position) => offset(start + position);
+        if (block.type === "code" || block.type === "codespan") {
+          const from = toSource(0);
+          let to = toSource(block.raw.replace(/\n+$/, "").length);
+          // Marked can trim the end of the last list item, including code spaces.
+          if (block.type === "code") while (source[to] === " " || source[to] === "\t") to++;
+          if (from < last || to <= from) continue;
+          result += source.slice(last, from) + add(source.slice(from, to));
+          last = to;
+        } else if (block.type === "list") {
+          walk(block.items, block.raw, toSource);
+        } else if (block.type === "blockquote" || block.type === "list_item") {
+          const nested = markdownOffsets(block.text, containerOffsets(block.raw, block.text, toSource));
+          walk(block.tokens, nested.text, nested.offset);
+        } else if (!blocksOnly && block.type === "table") {
+          const table = tableOffsets(block.raw, toSource);
+          walk([...block.header, ...block.rows.flat()].flatMap((cell) => cell.tokens), table.text, table.offset);
+        } else if (!blocksOnly && block.tokens) {
+          walk(block.tokens, block.raw, toSource);
+        }
+      }
+    }
+    const normalized = markdownOffsets(source);
+    walk(markedLib.lexer(normalized.text, { gfm: true }), normalized.text, normalized.offset);
+    return result + source.slice(last);
+  }
+
+  function protectCode(source, { components = false, html = false, blocksOnly = false } = {}) {
+    const slots = placeholders(source, "CGXLITERALCODE");
+    if (html) return { text: source.replace(literalHtmlCode, (match) => slots.add(match)), restore: slots.restore };
+    const blocks = maskMarkdownCode(source, slots.add, blocksOnly);
+    if (blocksOnly) return { text: blocks, restore: slots.restore };
+    const text = blocks.replace(components ? literalCodeOrComponent : literalHtmlCode, (match) => {
+      const original = slots.restore(match);
+      const component = components && original.match(codeComponent);
+      if (!component || component[0] !== original) return slots.add(original);
+      const language = component[1].match(/\blanguage\s*=\s*["']([\w+-]+)["']/i)?.[1];
+      const code = component[2].replace(/^\r?\n|\r?\n$/g, "");
+      return `\n\n${slots.add(markdownCodeBlock(code, language))}\n\n`;
+    });
+    return { text, restore: slots.restore };
+  }
 
   function stripLinkTracking(text) {
-    // Skip fenced blocks and inline code, where URLs may be literal examples.
-    return text.replace(codeOrUrl, (match, fence, ticks, tag, offset) => {
-      if (fence || ticks || tag) return match;
+    return text.replace(webUrls, (match, offset) => {
       const bare = match.replace(/[.,:;!?*~_]+$/, "");
       if (bare === match) return stripUrlTracking(match);
       // Punctuation in an explicit destination is part of the URL.
@@ -129,8 +269,14 @@
     });
   }
 
+  function cleanProse(text) {
+    const masked = protectCode(text);
+    return masked.restore(stripLinkTracking(clean(masked.text)).trim());
+  }
+
   function sanitizeMarkdownLinks(text) {
-    let out = String(text || "");
+    const { text: prose, restore } = protectCode(String(text || ""));
+    let out = prose;
     const remote = "https?:\\/\\/[^\\s)]+(?:\\([^)]*\\)[^\\s)]*)?";
     const imageRe = new RegExp(`!\\[([^\\]]*)\\]\\((${remote})\\)`, "g");
     const linkRe = new RegExp(`\\[([^\\]]*)\\]\\((${remote})\\)`, "g");
@@ -146,7 +292,7 @@
       isArchiveSafeUrl(url) ? match : prefix
     );
     // Clean the common residue produced by a removed citation/widget link.
-    return stripLinkTracking(out).replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+    return restore(stripLinkTracking(out).replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n"));
   }
 
   // Preserve simple inline diagrams in HTML while allowing only basic SVG
@@ -613,7 +759,107 @@
     return { id, name, page, start, end, sandboxPath, messageId, urls };
   }
 
+  const chartQuoted = String.raw`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`;
+  const chartComponent = new RegExp(String.raw`<Chart\b((?:${chartQuoted}|[^"'<>])*?)\/\s*>`, "gi");
+  const chartAttribute = new RegExp(String.raw`\s+([\w-]+)(?:\s*=\s*(${chartQuoted}|\{(?:${chartQuoted}|[^"'<>])*?\}(?=$|\s+[\w-]+(?:\s|=|$))|[^{}\s"']+))?`, "gy");
+  const barColors = ["#2563eb", "#0f766e", "#b45309", "#9333ea", "#be123c", "#4d7c0f", "#0369a1", "#a21caf", "#475569", "#c2410c"];
+
+  function parseBarChart(attributes) {
+    let literal;
+    for (const [, name, value] of attributes.matchAll(chartAttribute)) {
+      if (name.toLowerCase() === "content") { literal = value; break; }
+    }
+    if (!literal || literal.length > 65536) return null;
+    const text = literal.slice(1, -1).trim();
+    const quoted = literal[0] !== "{";
+    const serialized = quoted ? text.replace(/&(?:quot|apos|#39|amp|lt|gt);/g, (entity) => ({
+      "&quot;": '"', "&apos;": "'", "&#39;": "'", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+    })[entity]) : text.startsWith("{") ? text : literal;
+
+    // Chart properties are data literals. Normalize keys and quotes for JSON.parse.
+    const json = serialized.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z_$][\w$]*(?=\s*:)|,\s*(?=[}\]])/g, (token) => {
+      if (token[0] === '"') return token;
+      if (token[0] === "'") {
+        return '"' + token.slice(1, -1).replace(/\\.|"/g, (part) => part === "\\'" ? "'" : part === '"' ? '\\"' : part) + '"';
+      }
+      return token[0] === "," ? "" : JSON.stringify(token);
+    });
+    let chart;
+    try { chart = JSON.parse(json); } catch { return null; }
+    if (chart?.chartType !== "bar" || typeof chart.xKey !== "string" || !chart.xKey) return null;
+    if (!Array.isArray(chart.series) || !chart.series.length || chart.series.length > barColors.length) return null;
+    if (!Array.isArray(chart.data) || !chart.data.length || chart.data.length > 100) return null;
+    if (!chart.series.every((series) => typeof series?.dataKey === "string" && series.dataKey)) return null;
+    if (!chart.data.every((row) => row && Object.hasOwn(row, chart.xKey))) return null;
+
+    const textValue = (value) => typeof value === "string" || typeof value === "number" ? String(value) : "";
+    const numberValue = (value) => typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
+    const series = chart.series.map(({ dataKey, label }, index) => ({ key: dataKey, label: textValue(label) || dataKey, color: barColors[index] }));
+    const rows = chart.data.map((row) => ({ label: textValue(row[chart.xKey]), values: series.map(({ key }) => numberValue(row[key])) }));
+    const values = rows.flatMap((row) => row.values);
+    if (!values.every(Number.isFinite)) return null;
+    const min = numberValue(chart.yAxisMin);
+    const max = numberValue(chart.yAxisMax);
+    const lower = Number.isFinite(min) ? min : Math.min(0, ...values);
+    const dataUpper = Math.max(0, ...values);
+    const upper = Number.isFinite(max) ? max : dataUpper > lower ? dataUpper : lower + 1;
+    if (upper <= lower || !Number.isFinite(upper - lower)) return null;
+
+    return {
+      xKey: chart.xKey, series, rows, lower, upper,
+      title: textValue(chart.title) || textValue(chart.meta?.title), footer: textValue(chart.meta?.footer),
+    };
+  }
+
+  function barChartMarkdown(chart) {
+    const cell = (value) => mdLabel(esc(value)).replace(/[`*_~]/g, "\\$&");
+    const line = (values) => `| ${values.map(cell).join(" | ")} |`;
+    return [
+      chart.title && `**${cell(chart.title)}**\n`,
+      line([chart.xKey, ...chart.series.map((series) => series.label)]),
+      line(["---", ...chart.series.map(() => "---:")]),
+      ...chart.rows.map((row) => line([row.label, ...row.values])),
+      chart.footer && `\n${cell(chart.footer)}`,
+    ].filter(Boolean).join("\n");
+  }
+
+  function barChartHtml(chart) {
+    const left = 64, top = 14, bottom = 254;
+    const width = Math.max(520, left + 16 + chart.rows.length * Math.max(72, chart.series.length * 22));
+    const groupWidth = (width - left - 16) / chart.rows.length;
+    const barWidth = groupWidth * 0.72 / chart.series.length;
+    const y = (value) => bottom - ((Math.max(chart.lower, Math.min(chart.upper, value)) - chart.lower) / (chart.upper - chart.lower)) * (bottom - top);
+    const zero = y(0);
+    const grid = Array.from({ length: 5 }, (_, index) => {
+      const value = chart.lower + (chart.upper - chart.lower) * (index / 4);
+      const height = y(value);
+      const rounded = Number(value.toPrecision(4));
+      const label = Number.isFinite(rounded) ? rounded : value.toExponential();
+      return `<path d="M${left} ${height}H${width - 16}" stroke="currentColor" opacity=".18"/><text x="${left - 8}" y="${height + 4}" text-anchor="end">${label}</text>`;
+    }).join("");
+    const groups = chart.rows.map((row, index) => {
+      const center = left + (index + 0.5) * groupWidth;
+      const bars = row.values.map((value, seriesIndex) => {
+        const series = chart.series[seriesIndex];
+        const x = center - 0.36 * groupWidth + seriesIndex * barWidth;
+        return `<rect x="${x}" y="${Math.min(zero, y(value))}" width="${barWidth * 0.9}" height="${Math.abs(zero - y(value))}" fill="${series.color}"><title>${esc(row.label)}: ${esc(series.label)} ${value}</title></rect>`;
+      }).join("");
+      const maxLabel = Math.floor(groupWidth / 8);
+      const label = row.label.length > maxLabel ? `${row.label.slice(0, maxLabel - 1)}…` : row.label;
+      return `${bars}<text x="${center}" y="278" text-anchor="middle">${esc(label)}<title>${esc(row.label)}</title></text>`;
+    }).join("");
+    const legend = chart.series.map((series) => `<li><span style="background:${series.color}" aria-hidden="true"></span>${esc(series.label)}</li>`).join("");
+    return `<figure class="bar-chart">${chart.title ? `<figcaption>${esc(chart.title)}</figcaption>` : ""}<div class="bar-chart-plot"><svg role="img" aria-label="${esc(chart.title || "Bar chart")}" width="${width}" viewBox="0 0 ${width} 294" fill="currentColor" font-size="12">${grid}${groups}</svg></div><ul class="bar-chart-legend">${legend}</ul>${chart.footer ? `<p>${esc(chart.footer)}</p>` : ""}</figure>`;
+  }
+
   function renderRichText(text, refs, ctx, messageId = null, metadata = null) {
+    const original = String(text || "");
+    const code = protectCode(original, { components: true });
+    const charts = placeholders(original, "CGXCHART");
+    text = code.text.replace(chartComponent, (match, attributes) => {
+      const chart = parseBarChart(code.restore(attributes).trimEnd());
+      return chart ? `\n\n${charts.add(chart)}\n\n` : match;
+    });
     text = preprocessWritingBlocks(text, refs, metadata, ctx);
     // Sandbox links are files generated by ChatGPT. Replace them with a file
     // marker so content.js can try sandbox endpoints, then keep the original
@@ -624,10 +870,9 @@
     });
     let md = text;
     let src = text;
-    const tokens = new Map();
+    const tokens = placeholders(original, "CGXT", true);
     const token = (html, block) => {
-      const t = `CGXT${tokens.size}Z`;
-      tokens.set(t, html);
+      const t = tokens.add(html);
       return block ? `\n\n${t}\n\n` : t;
     };
 
@@ -744,9 +989,11 @@
     }
 
     md = sanitizeMarkdownLinks(clean(md)).replace(/ {2,}\(\[/g, " ([").replace(/\n{3,}/g, "\n\n").trim();
-    let html = markedLib.parse(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").trim());
-    for (const [t, h] of tokens) html = html.split(`<p>${t}</p>`).join(h).split(t).join(h);
-    html = html.replace(/<table>/g, '<div class="table-wrap"><table>').replace(/<\/table>/g, "</table></div>");
+    md = charts.restore(code.restore(md), barChartMarkdown);
+    src = sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").trim();
+    src = charts.restore(src, (chart) => token(barChartHtml(chart), true));
+    const html = tokens.restore(markedLib.parse(code.restore(src)))
+      .replace(/<table>/g, '<div class="table-wrap"><table>').replace(/<\/table>/g, "</table></div>");
     return { md, html };
   }
 
@@ -778,7 +1025,7 @@
       if (!text || !text.trim()) return;
       if (role === "user") {
         // ChatGPT displays user messages as-is, without Markdown interpretation.
-        const t = stripLinkTracking(clean(text)).trim();
+        const t = cleanProse(text);
         mdParts.push(t);
         htmlParts.push(`<div class="plain">${esc(t)}</div>`);
       } else {
@@ -833,10 +1080,10 @@
         break;
       case "reasoning_recap":
         if (!options.thinking) return null;
-        if (typeof c.content === "string" && c.content.trim()) return { kind: "thinking", text: stripLinkTracking(c.content.trim()), seconds: thinkingSeconds(c.content) };
+        if (typeof c.content === "string" && c.content.trim()) return { kind: "thinking", text: cleanProse(c.content), seconds: thinkingSeconds(c.content) };
         break;
       case "code":
-        if (c.text) addText("```" + (c.language && c.language !== "unknown" ? c.language : "") + "\n" + c.text + "\n```");
+        if (c.text) addText(markdownCodeBlock(c.text, c.language));
         break;
       case "execution_output":
       case "computer_output":
@@ -1011,7 +1258,7 @@
   function cardBodyHtml(markdown) {
     // breaks: ChatGPT shows a user message as typed, so a single newline is a
     // real line break and must survive as <br>, not collapse into a space.
-    let html = String(markedLib.parse(String(markdown || "").trim(), { breaks: true }) || "").trim();
+    let html = String(markedLib.parse(markdown, { breaks: true }) || "").trim();
     html = html.replace(/<p>([\s\S]*?)<\/p>/g, '<p style="margin:0 0 8px"><strong>$1</strong></p>');
     html = html.replace(/<img /g, '<img style="max-width:100%;height:auto;border-radius:8px" ');
     html = html.replace(/<pre>/g, '<pre style="margin:0 0 8px;white-space:pre-wrap">');
@@ -1030,11 +1277,12 @@
     const prose = [];
     const rest = [];
     const inline = [];
-    let fence = false;
-    for (const raw of String(content).split(/\r?\n/)) {
+    const code = protectCode(content, { blocksOnly: true });
+    for (const raw of code.text.split(/\r?\n/)) {
+      const restored = code.restore(raw);
+      if (restored !== raw) { rest.push(restored); continue; }
       const line = raw.trim();
-      if (/^(```|~~~)/.test(line)) { fence = !fence; rest.push(raw); continue; }
-      if (fence || !line || /^\|/.test(line)) { rest.push(raw); continue; }
+      if (!line || /^\|/.test(line)) { rest.push(raw); continue; }
       if (/!\[/.test(line) || isAttachmentLine(line)) { inline.push(rest.length); rest.push(line); continue; }
       prose.push(line);
     }
@@ -1055,7 +1303,8 @@
   const EMPTY_CARD = ["| &nbsp; |", "| :--- |", ""];
 
   function questionCard(text, allowHtml) {
-    const content = String(text || "").trim();
+    const code = protectCode(String(text || ""));
+    const content = code.restore(code.text.trim());
     if (!content) return null;
     if (allowHtml) {
       return [
@@ -1078,7 +1327,8 @@
     } else {
       cards.push(...EMPTY_CARD);
     }
-    const tail = below.join("\n").trim();
+    const blocks = protectCode(below.join("\n"), { blocksOnly: true });
+    const tail = blocks.restore(blocks.text.trim());
     return [...cards, ...(tail ? [tail, ""] : [])];
   }
 
@@ -1102,7 +1352,7 @@
       }
       previousRole = t.role;
     });
-    return lines.join("\n").trimEnd() + "\n";
+    return lines.join("\n").replace(/\n+$/, "") + "\n";
   }
 
   function toHtml(conv, turns) {
@@ -1218,6 +1468,10 @@ th[align=center],td[align=center]{text-align:center}
 .product strong{font-size:16px;font-weight:500;line-height:1.4}
 .product .meta{color:var(--muted);font-size:15px;line-height:1.5}
 figure.asset{margin:0 0 16px}
+.bar-chart{margin:0 0 16px}.bar-chart figcaption{font-weight:600;margin-bottom:8px}
+.bar-chart-plot{overflow-x:auto}.bar-chart-plot svg{display:block;height:auto}
+.body .bar-chart-legend{display:flex;flex-wrap:wrap;gap:6px 16px;list-style:none;padding:0;margin:6px 0 10px}
+.body .bar-chart-legend li{margin:0}.bar-chart-legend span{display:inline-block;width:.8em;height:.8em;margin-right:.4em;border-radius:2px}
 figure.asset img{max-width:min(100%,600px);border-radius:24px;display:block}
 .attachment{font-size:14px;color:var(--muted)}
 .filecite{font-size:12px;background:var(--chip);color:var(--chip-ink);padding:3px 7px;border-radius:999px;text-decoration:none}
@@ -1267,5 +1521,5 @@ footer code{overflow-wrap:anywhere}
     };
   }
 
-  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, isSafeExportUrl, sanitizeMarkdownLinks, stripUrlTracking, escapeHtml: esc };
+  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, isSafeExportUrl, sanitizeMarkdownLinks, stripUrlTracking, protectCode, escapeHtml: esc };
 })();
