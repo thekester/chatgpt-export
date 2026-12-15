@@ -140,3 +140,11 @@ test("unmatched backticks outside a chart and extra component attributes do not 
   assert.match(markdown, /\| Monday \| 4 \|/);
   assert.match(markdown, /A literal backtick ` here\./);
 });
+
+test("inline SVG diagrams keep their text elements", () => {
+  const svg = '<svg viewBox="0 0 340 90" width="100%">\n  <rect x="20" y="10" width="300" height="70" rx="8" fill="#287c9c" />\n  <text x="170" y="50" font-size="16" text-anchor="middle" fill="#ffffff">POCO-back-up</text>\n</svg>';
+  const { markdown, html } = response([svg, "<text>Rich card text</text> stays stripped"].join("\n\n"));
+  assert.match(html, /<text x="170" y="50" font-size="16" text-anchor="middle" fill="#ffffff">POCO-back-up<\/text>/);
+  assert.match(markdown, /\[Diagram available in the HTML export\.\]/);
+  assert.doesNotMatch(html, /<text>Rich card text/);
+});
