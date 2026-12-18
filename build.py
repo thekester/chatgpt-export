@@ -1,4 +1,7 @@
-"""Produit des builds Chrome, Chromium, Edge et Firefox dans dist/.
+"""Produit des builds Chrome, Chromium, Edge, Firefox et Safari dans dist/.
+
+Le build Safari dans dist/safari est une extension Web ; build_safari.py peut
+ensuite la placer dans un projet Xcode pour Safari.
 
 Usage : python3 build.py
 """
@@ -22,6 +25,13 @@ def firefox(m):
 def chromium_family(m):
     m["background"] = {"service_worker": bg}
     m.pop("browser_specific_settings", None)
+    return m
+
+def safari(m):
+    # Safari supports Manifest V3 service workers. Keep only the Safari
+    # background declaration and advertise the minimum version we target.
+    m["background"] = {"service_worker": bg}
+    m["browser_specific_settings"] = {"safari": {"strict_min_version": "16.4"}}
     return m
 
 def build(name, adapt):
@@ -61,5 +71,6 @@ for name, adapt in (
     ("chromium", chromium_family),
     ("edge", chromium_family),
     ("firefox", firefox),
+    ("safari", safari),
 ):
     build(name, adapt)

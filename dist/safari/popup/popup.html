@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChatGPT Export</title>
+  <style>
+    :root {
+      --bg: #fbfbfa;
+      --panel: #ffffff;
+      --ink: #1d232b;
+      --muted: #5b6573;
+      --line: #dfe3e8;
+      --accent: #2b4c7e;
+      --accent-ink: #ffffff;
+      --accent-soft: rgba(43, 76, 126, .08);
+      --error: #a3261c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1b1f24;
+        --panel: #22272e;
+        --ink: #e8ebef;
+        --muted: #9aa4b1;
+        --line: #333a43;
+        --accent: #8fb0e0;
+        --accent-ink: #13171c;
+        --accent-soft: rgba(143, 176, 224, .12);
+        --error: #f08a80;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 340px;
+      max-width: 100%;
+      padding: 14px 16px 12px;
+      background: var(--bg);
+      color: var(--ink);
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    [hidden] { display: none !important; }
+    button, input, select { font: inherit; color: inherit; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+    header img { width: 28px; height: 28px; }
+    h1 { margin: 0; font-size: 15px; font-weight: 650; }
+    #tab-hint { margin: 0; color: var(--muted); font-size: 12px; }
+    #tab-hint.error { color: var(--error); }
+
+    h2 { margin: 0 0 6px; color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
+    section.step { margin-bottom: 14px; }
+    .hint { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+
+    .formats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); min-width: 0; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    .formats label { display: flex; align-items: center; justify-content: center; padding: 7px 2px; border-left: 1px solid var(--line); font-size: 13px; cursor: pointer; }
+    .formats label:first-child { border-left: 0; }
+    .formats input { position: absolute; opacity: 0; pointer-events: none; }
+    .formats label:has(input:checked) { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+    .formats label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+    .action { display: grid; gap: 1px; width: 100%; margin: 0 0 8px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); text-align: left; cursor: pointer; }
+    .action strong { font-weight: 620; }
+    .action span { color: var(--muted); font-size: 12px; }
+    .action:not(:disabled):hover { border-color: var(--accent); }
+    .action.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+    .action.primary span { color: inherit; opacity: .85; }
+    .action:disabled { opacity: .45; cursor: default; }
+    .history { margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+    .history .action { margin: 0; border: 0; border-radius: 8px 8px 0 0; background: transparent; }
+    .history:has(.action:not(:disabled):hover) { border-color: var(--accent); }
+    .limit { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 7px 12px 9px; border-top: 1px dashed var(--line); color: var(--muted); font-size: 12.5px; cursor: pointer; }
+    .limit input[type=number] { width: 72px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
+    .limit input[type=number]:disabled { opacity: .5; }
+
+    details { margin-bottom: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+    summary { padding: 9px 12px; font-weight: 600; cursor: pointer; list-style: none; }
+    summary::-webkit-details-marker { display: none; }
+    summary::before { content: "›"; display: inline-block; width: 14px; color: var(--muted); transition: transform .12s; }
+    details[open] summary::before { transform: rotate(90deg); }
+    summary small { color: var(--muted); font-weight: 400; }
+    .group { padding: 4px 12px 10px; border-top: 1px solid var(--line); }
+    .group h3 { margin: 8px 0 6px; color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
+    .option { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; column-gap: 8px; margin: 0 0 7px; font-size: 13px; cursor: pointer; }
+    .option input { margin: 2px 0 0; accent-color: var(--accent); width: 15px; height: 15px; }
+    .info { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 1px solid var(--muted); border-radius: 50%; background: transparent; color: var(--muted); font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; }
+    .info:hover, .info:focus-visible, .info[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
+    #help { margin: -2px 0 9px; padding: 7px 9px; border-left: 3px solid var(--accent); border-radius: 4px; background: var(--accent-soft); color: var(--muted); font-size: 12px; }
+    .number-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 7px; font-size: 13px; }
+    .number-row input { width: 80px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
+    .grant-row { display: flex; align-items: center; gap: 8px; margin: 2px 0 4px; }
+    #grant { flex: 1; margin: 0; padding: 6px 10px; border: 1px dashed var(--accent); border-radius: 6px; background: transparent; color: var(--accent); font-size: 12.5px; cursor: pointer; }
+    .jex-note { margin: 0 0 6px; color: var(--muted); font-size: 12px; }
+
+    /* Request the wider toolbar popup when options are open. Column layouts
+       depend on the space the browser actually gives the popup. */
+    body.wide { width: 760px; }
+    @media (min-width: 700px) {
+      body.wide { padding: 10px 14px; }
+      body.wide .top { display: grid; grid-template-columns: 200px 1fr; gap: 16px; align-items: start; }
+      body.wide .top header { margin: 4px 0 0; }
+      body.wide .groups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+      body.wide .col + .col { border-left: 1px solid var(--line); }
+      body.wide .col > .group:first-child { border-top: 0; }
+      body.wide section.step { margin-bottom: 10px; }
+      body.wide .option { margin-bottom: 5px; }
+      body.wide .group h3 { margin-top: 6px; }
+      body.wide details { margin-bottom: 0; }
+      body.wide #actions { display: grid; grid-template-columns: 1fr 1fr 1.3fr; gap: 8px; align-items: stretch; }
+      body.wide #actions .action { align-content: start; }
+      body.wide #actions .action, body.wide #actions .history { margin: 0; }
+      body.wide #actions .history { display: flex; flex-direction: column; }
+      body.wide #actions .history .action { flex: 1; }
+    }
+    @media (pointer: coarse) {
+      body, body.wide { width: 100%; }
+      .formats label, .action { min-height: 44px; }
+    }
+    @media (max-width: 330px) {
+      .formats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .formats label:nth-child(odd) { border-left: 0; }
+      .formats label:nth-child(n+3) { border-top: 1px solid var(--line); }
+    }
+
+    #job { margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--accent-soft); }
+    #progress-wrap { display: flex; align-items: center; gap: 8px; }
+    #progress-wrap progress { flex: 1; height: 7px; accent-color: var(--accent); }
+    #progress-percent { min-width: 36px; text-align: right; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    #activity-wrap summary { padding: 6px 0 0; color: var(--muted); font-size: 12px; font-weight: 500; }
+    #activity-wrap { border: 0; margin: 0; background: transparent; }
+    #activity-list { display: grid; gap: 4px; max-height: 110px; overflow-y: auto; margin: 6px 0 0; padding: 0 0 0 16px; color: var(--muted); font-size: 11.5px; }
+    #activity-list li:last-child { color: var(--ink); }
+    #cancel-job { width: 100%; margin-top: 8px; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--error) 55%, var(--line)); border-radius: 6px; background: transparent; color: var(--error); cursor: pointer; }
+    #review-delete { width: 100%; margin-top: 8px; padding: 7px 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--panel); color: var(--ink); font-weight: 600; cursor: pointer; }
+    #history-export-dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; padding: 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); box-shadow: 0 12px 36px rgba(0,0,0,.28); }
+    #history-export-dialog::backdrop { background: rgba(0,0,0,.48); }
+    #history-export-dialog h2 { margin: 0 0 8px; color: var(--ink); font-size: 16px; letter-spacing: 0; text-transform: none; }
+    #history-export-dialog p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+    #history-export-dialog .option { grid-template-columns: auto minmax(0, 1fr); margin: 12px 0; padding: 10px; border: 1px solid var(--line); border-radius: 7px; }
+    #history-export-dialog .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    #history-export-dialog .dialog-actions button { padding: 7px 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); cursor: pointer; }
+    #history-export-dialog .dialog-actions .primary { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+    #status { min-height: 1.4em; margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+    #status:empty { display: none; }
+    #status.error { color: var(--error); }
+    #job:not(:has(> :not([hidden]):not(:empty))) { display: none; }
+
+    footer { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+    footer button { padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+    footer button:hover { color: var(--ink); }
+    #download-failures { color: var(--error); }
+  </style>
+</head>
+<body>
+  <div class="top">
+  <header>
+    <img src="../icons/icon-32.png" alt="">
+    <div>
+      <h1>ChatGPT Export</h1>
+      <p id="tab-hint">Save your conversations as files.</p>
+    </div>
+  </header>
+
+  <section class="step">
+    <h2>1 · Format</h2>
+    <fieldset class="formats" aria-label="Export format">
+      <label><input type="radio" name="format" value="md"> Markdown</label>
+      <label><input type="radio" name="format" value="html"> HTML</label>
+      <label><input type="radio" name="format" value="both"> Both</label>
+      <label><input type="radio" name="format" value="jex"> Joplin</label>
+    </fieldset>
+    <p id="format-hint" class="hint"></p>
+    <p class="hint jex-only" hidden>Exporting several conversations creates a single .jex containing one “ChatGPT conversations” notebook, with one note per conversation.</p>
+  </section>
+  </div>
+
+  <section class="step">
+    <h2>2 · Options</h2>
+  <details id="advanced">
+    <summary>Adjust the options <small>(images, thinking, Markdown style…)</small></summary>
+    <div class="groups">
+    <div class="col">
+    <div class="group">
+      <h3>Content</h3>
+      <label class="option"><input type="checkbox" id="opt-thinking"><span>Thinking summaries</span><button class="info" type="button" data-help="Keeps visible reasoning summaries exposed by ChatGPT. They are grouped into one Thinking section with a total duration. Hidden chain-of-thought is never exported." aria-label="What are thinking summaries?">i</button></label>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-branches"><span>All branches and regenerations</span><button class="info" type="button" data-help="Includes alternative response branches and regenerations when ChatGPT exposes them." aria-label="What does All branches and regenerations do?">i</button></label>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-json"><span>Raw data (JSON)</span><button class="info" type="button" data-help="Adds the original conversation JSON to the export root. Useful for backups and future re-rendering." aria-label="What does Raw data do?">i</button></label>
+    </div>
+    <div class="group">
+      <h3>Markdown flavor</h3>
+      <label class="option"><input type="radio" name="md-html" value="html"><span>Markdown with HTML elements</span><button class="info" type="button" data-help="Renders each of your messages as a self-contained table block with a pale blue background and no borders, holding the whole message: sent images, attachments, pasted code and pasted tables included. A message with no sentence at all still gets a card: an image or attachment sent without a comment moves into it." aria-label="What is Markdown with HTML elements?">i</button></label>
+      <label class="option"><input type="radio" name="md-html" value="pure"><span>Pure Markdown only</span><button class="info" type="button" data-help="Renders your question as one table cell; multi-line questions stay together with line breaks, and images, attachments, code and tables follow it. Editors that rewrite Markdown, such as Joplin's Rich Text editor, may escape raw HTML; use Pure Markdown there." aria-label="What is Pure Markdown?">i</button></label>
+    </div>
+    </div>
+
+    <div class="col">
+    <div class="group">
+      <h3>Images &amp; files</h3>
+      <p class="jex-note jex-only" hidden>Joplin exports always include images, attachments and generated files inside the .jex.</p>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-images"><span>Save images in an images/ folder</span><button class="info" type="button" data-help="Downloads image assets into a separate images/ directory inside the export archive. It keeps Markdown links instead of embedding Base64 data." aria-label="What does Save images in a folder do?">i</button></label>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-files"><span>Save attachments and generated files in a files/ folder</span><button class="info" type="button" data-help="Downloads attachments and generated files into a separate files/ directory inside the export archive. It keeps Markdown links instead of embedding Base64 data." aria-label="What does Save attachments in a folder do?">i</button></label>
+      <label class="option jex-hidden"><input type="radio" name="media-mode" value="links" checked><span>Keep images and files as links</span><button class="info" type="button" data-help="Keep images and files as links leaves remote URLs or saved relative files. Embed images and files (Base64) copies binary media into the Markdown itself. Normal web links, source citations, and text are never converted to Base64." aria-label="What is the image and file mode?">i</button></label>
+      <label class="option jex-hidden"><input type="radio" name="media-mode" value="embedded"><span>Embed images and files (Base64)</span><button class="info" type="button" data-help="Copies binary media into the Markdown itself: one self-contained file, but much larger. Normal web links, source citations, and text are never converted to Base64." aria-label="What does Embed images and files do?">i</button></label>
+      <div id="grant-hint" class="grant-row" hidden><button id="grant" type="button" hidden>Allow external media</button><button class="info" type="button" data-help="This optional permission only allows downloading images or files hosted outside ChatGPT. It does not choose between links and Base64." aria-label="What does Allow external media do?">i</button></div>
+    </div>
+    </div>
+
+    <div class="col">
+    <div class="group">
+      <h3>History export</h3>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-incremental"><span>Incremental (skip unchanged)</span><button class="info" type="button" data-help="Skips conversations that have not changed since the previous history export." aria-label="What does Incremental history export do?">i</button></label>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-checksums"><span>SHA-256 checksums in manifest</span><button class="info" type="button" data-help="Adds a SHA-256 hash for each exported file so the archive can be verified later." aria-label="What do SHA-256 checksums do?">i</button></label>
+      <label class="number-row jex-hidden">Max ZIP size (MB) <input type="number" id="opt-part-size" min="100" max="4096" step="100" value="1024"></label>
+      <label class="number-row jex-only" hidden>Pause between conversations (s) <input type="number" id="opt-jex-delay" min="0" max="30" step="0.5" value="2"></label>
+    </div>
+    </div>
+    </div>
+  </details>
+  <p id="help" role="status" hidden></p>
+  </section>
+
+  <section class="step">
+    <h2>3 · What to export</h2>
+    <div id="actions">
+    <button id="current" class="action primary" type="button"><strong>This conversation</strong><span>The chat open in this tab</span></button>
+    <button id="pick" class="action" type="button"><strong>Choose conversations…</strong><span>Search, filter and tick them in a large window. You can delete from there too.</span></button>
+    <div class="history">
+      <button id="all" class="action" type="button"><strong id="all-title">Entire history</strong><span>Includes archived, project and shared chats</span></button>
+      <label class="limit"><input type="checkbox" id="opt-limit"> Only the <input type="number" id="opt-history-count" min="1" max="100000" step="1" value="100" aria-label="Number of recent conversations"> most recent <button class="info" type="button" data-help="Limited export selects the most recently updated active conversations and is much faster to start. Full history also includes archived, project, and shared conversations." aria-label="What does the limit do?" style="margin-left:auto">i</button></label>
+    </div>
+    </div>
+  </section>
+
+  <section id="job" aria-live="polite">
+    <div id="progress-wrap" hidden><progress id="bar" value="0" max="100"></progress><span id="progress-percent">0%</span></div>
+    <p id="status" role="status"></p>
+    <details id="activity-wrap" hidden><summary>Details</summary><ol id="activity-list"></ol></details>
+    <p id="keep-tab" class="hint" hidden>Keep the ChatGPT tab open until the export ends: reloading or closing it stops the export. You can close this popup. To keep chatting, open ChatGPT in another window; new conversations will not be part of this export.</p>
+    <button id="cancel-job" type="button" hidden>Cancel export</button>
+    <button id="review-delete" type="button" hidden>Review or delete the exported conversations…</button>
+  </section>
+
+  <dialog id="history-export-dialog" aria-labelledby="history-export-title">
+    <h2 id="history-export-title">Export conversation history?</h2>
+    <p>The export starts now and may take a while. You can close this popup, but keep the ChatGPT tab open until it finishes.</p>
+    <p>Optional: free up your ChatGPT history once your conversations are saved. Nothing is deleted before the export is complete.</p>
+    <label class="option"><input type="checkbox" id="auto-delete-after-export"><span>After the export is complete, delete from ChatGPT the conversations that were exported successfully, <strong>including pinned conversations</strong></span></label>
+    <label id="auto-delete-projects-row" class="option" hidden><input type="checkbox" id="auto-delete-projects"><span>Also delete the projects those conversations belong to, <strong>including pinned projects</strong></span></label>
+    <p id="delete-projects-warning" hidden>Deleting a project permanently removes all its chats, its project instructions, and the files stored only in that project. Instructions and project files are not included in this export. A project is kept if any of its conversations failed to export. Pinning a project does not protect it: a pinned project is deleted like any other project.</p>
+    <label id="confirm-auto-delete-row" class="option" hidden><input type="checkbox" id="confirm-auto-delete"><span>I understand: deletion starts only after the export files have been created in the format I chose and their download has started. Deletion cannot be undone, and the browser cannot check that I kept the files.</span></label>
+    <p>How deletion works: 1) every selected conversation is exported first; 2) the export files are created and downloaded; 3) only then are the successfully exported conversations deleted. If you confirm here, you will not be asked again at the end. Conversations that fail to export are never deleted. Pinned conversations and pinned projects are treated like all the others: pinning does not exclude them from deletion. Deleted conversations may take up to 10 minutes to disappear from your history.</p>
+    <div class="dialog-actions">
+      <button id="cancel-history-export" type="button">Cancel</button>
+      <button id="start-history-export" class="primary" type="button">Start export</button>
+    </div>
+  </dialog>
+
+  <footer>
+    <button id="download-failures" type="button" hidden>Download failure log</button>
+    <button id="download-log" type="button" hidden>Download diagnostic log</button>
+  </footer>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -5,3 +5,6 @@ conversations/
 exports/
 __pycache__/
 
+# Generated Safari Xcode project (python build_safari.py).
+build/
+

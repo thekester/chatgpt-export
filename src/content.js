@@ -1015,7 +1015,7 @@
         out.push({id,conversation_id:id,title:(link.getAttribute('aria-label')||link.innerText||'Project conversation').trim()});
       }
     }catch(_){}
-    const seen=new Map(); for(const x of out){const id=x&& (x.conversation_id||x.id);if(id)seen.set(id,x);} 
+    const seen=new Map(); for(const x of out){const id=x&& (x.conversation_id||x.id);if(id)seen.set(id,x);}
     if(!fetched && preview.length) setCapability('project_conversations','fallback','Using previews available in the Projects sidebar.');
     const conversations=[...seen.values()];
     conversations._cgxComplete=fetched&&cursor==null;
@@ -1546,6 +1546,19 @@
 
   api.runtime.onMessage.addListener((msg,_sender,sendResponse)=>{
     if(msg.type==='cgx-cancel-job'){sendResponse(cancelJob());return false;}
+    // Safari popovers cannot save blob downloads, so the popup asks the ChatGPT tab to do it.
+    if(msg.type==='cgx-download-text'){
+      try {
+        const a=document.createElement('a');
+        const url=URL.createObjectURL(new Blob([String(msg.text||'')],{type:msg.mime||'text/plain;charset=utf-8'}));
+        a.href=url;
+        a.download=String(msg.filename||'download.txt');
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),30000);
+        sendResponse({ok:true});
+      } catch(e) { sendResponse({ok:false,error:String((e&&e.message)||e)}); }
+      return false;
+    }
     if(msg.type==='cgx-open-picker'){
       if(typeof globalThis.CGX_openPicker!=='function'){sendResponse({ok:false,error:'The conversation picker is not loaded. Reload the ChatGPT tab.'});return false;}
       globalThis.CGX_openPicker(msg.formats||{},msg.format||'both',{review:!!msg.review});

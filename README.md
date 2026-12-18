@@ -4,7 +4,7 @@ A lightweight browser extension for archiving ChatGPT conversations in durable, 
 
 Repository: [github.com/thekester/chatgpt-export](https://github.com/thekester/chatgpt-export)
 
-It works with Chrome, Chromium, Edge, and Firefox without an intermediary server. Exports use the data available from the current ChatGPT session and preserve media, files, sources, and metadata whenever available.
+It works with Chrome, Chromium, Edge, Firefox, and Safari on macOS without an intermediary server. Exports use the data available from the current ChatGPT session and preserve media, files, sources, and metadata whenever available.
 
 ## Features
 
@@ -41,7 +41,7 @@ Download the ZIP for your browser from the [latest GitHub release](https://githu
 python build.py
 ```
 
-The script creates a ready-to-load folder and a versioned ZIP archive for Chrome, Chromium, Edge, and Firefox.
+The script creates a ready-to-load folder and a versioned ZIP archive for Chrome, Chromium, Edge, Firefox, and Safari.
 
 #### Chrome, Chromium, and Edge
 
@@ -57,6 +57,18 @@ The script creates a ready-to-load folder and a versioned ZIP archive for Chrome
 3. Select `manifest.json` in the Firefox build folder.
 
 Firefox uses `background.scripts`, while Chromium-based browsers use `background.service_worker`. `build.py` adapts the manifest automatically for each browser.
+
+#### Safari on macOS
+
+`dist/safari/` is a Safari Web Extension build. To test it temporarily, open Safari Settings, go to **Developer**, choose **Add Temporary Extension…**, and select `dist/safari/`. Temporary extensions are removed when Safari quits or after 24 hours.
+
+For a native macOS app containing the extension, use a Mac with Xcode installed:
+
+```bash
+python3 build_safari.py
+```
+
+The script packages the extension into an Xcode project with Apple's `safari-web-extension-packager` and builds a local app. Distribution through the App Store requires Apple Developer Program enrollment and App Store Connect. Safari 16.4 or later is targeted.
 
 ## Usage
 
@@ -171,7 +183,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.62**
+Current version: **0.6.63**
+
+Version **0.6.63** adds a Safari Web Extension build and a macOS Xcode packaging helper. Safari downloads diagnostic and failure logs through the ChatGPT tab.
 
 Version **0.6.62** preserves SVG `<text>` elements in HTML exports while continuing to strip rich-component `<text>` tags outside SVG. Markdown exports keep the note pointing to the HTML diagram.
 

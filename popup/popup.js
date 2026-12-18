@@ -131,18 +131,32 @@ function restoreDiagnosticLog() {
   } catch (_) {}
 }
 
-function downloadDiagnosticLog() {
-  if (!diagnosticDownload) return;
-  const stamp = String(diagnosticCreatedAt || new Date().toISOString()).replace(/[:.]/g, "-");
-  const blob = new Blob([diagnosticDownload], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
+const IS_SAFARI = /Safari\//.test(navigator.userAgent) && !/Chrome|Chromium|Edg\/|Firefox/.test(navigator.userAgent);
+
+function saveTextFile(filename, text, mime) {
+  const sourceTab = exportTabId ?? tabId;
+  if (IS_SAFARI && sourceTab != null) {
+    Promise.resolve(api.tabs.sendMessage(sourceTab, { type: "cgx-download-text", filename, text, mime }))
+      .then((result) => {
+        if (!result || !result.ok) throw new Error((result && result.error) || "No response from the ChatGPT tab.");
+      })
+      .catch((error) => addDiagnostic("download.via-tab.error", errorDetails(error)));
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
   const a = document.createElement("a");
   a.href = url;
-  a.download = `chatgpt-export-diagnostic-${stamp}.log`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function downloadDiagnosticLog() {
+  if (!diagnosticDownload) return;
+  const stamp = String(diagnosticCreatedAt || new Date().toISOString()).replace(/[:.]/g, "-");
+  saveTextFile(`chatgpt-export-diagnostic-${stamp}.log`, diagnosticDownload, "text/plain;charset=utf-8");
 }
 
 function updateFailureLog(failures) {
@@ -158,12 +172,7 @@ function downloadFailureLog() {
     notice: "Per-conversation export failures. Conversation contents and authentication data are omitted.",
     extension_version: manifestVersion(), generated_at: new Date().toISOString(), failures: liveFailures
   };
-  const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a"); a.href = url;
-  a.download = `chatgpt-export-failures-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  saveTextFile(`chatgpt-export-failures-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(payload, null, 2) + "\n", "application/json;charset=utf-8");
 }
 
 // ---------- Saved options ----------
