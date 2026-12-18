@@ -622,7 +622,9 @@
       }
       return `\n${body.trim()}\n`;
     });
-    out = out.replace(/<\/?(?:box|text)\b[^>]*>/gi, "\n");
+    // Inline SVG diagrams also use <text>. Match complete SVG blocks first so
+    // this rich-component strip step leaves their text elements untouched.
+    out = out.replace(/<svg\b[^>]*>[\s\S]*?<\/svg\s*>|<\/?(?:box|text)\b[^>]*>/gi, (match) => (/^<svg\b/i.test(match) ? match : "\n"));
     out = out.replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n");
     return out;
   }

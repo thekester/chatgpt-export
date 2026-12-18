@@ -171,7 +171,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.61**
+Current version: **0.6.62**
+
+Version **0.6.62** preserves SVG `<text>` elements in HTML exports while continuing to strip rich-component `<text>` tags outside SVG. Markdown exports keep the note pointing to the HTML diagram.
 
 Version **0.6.61** preserves literal code and indentation in exports, including code inside lists, quotes, and tables. It renders supported ChatGPT bar charts as SVG in HTML and as data tables in Markdown and Joplin.
 
