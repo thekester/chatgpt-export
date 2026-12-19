@@ -86,13 +86,13 @@
   }
 
   function safeDiagnosticPath() {
-    return location.pathname.split('/').map(part=>/^[A-Za-z0-9_-]{16,}$/.test(part)?`<id:${part.length}>`:part).join('/');
+    return location.pathname.split('/').map(part=>/^[A-Za-z0-9_~-]{16,}$/.test(part)?`<id:${part.length}>`:part).join('/');
   }
 
   function targetDiagnosticSummary() {
     const t=currentTarget();
     if(!t)return null;
-    return {type:t.type, shareRoute:t.shareRoute||null, id_length:String(t.id||'').length};
+    return {type:t.type, shareRoute:t.shareRoute||null, id_length:String(t.id||t.dotId||'').length};
   }
 
   function diagnosticSnapshot(extra = {}) {
@@ -472,6 +472,7 @@
       branch:'current', branch_count:branchCount,
       project_id:source.projectId||null, project_title:source.projectTitle||null,
       archived:!!source.archived, shared:!!source.shared, share_id:source.shareId||null,
+      ...(source.dot?{source_type:'dot_dom',partial_source:'Messages rendered in the current Dot view; hidden, virtualized, or unloaded turns may be missing.'}:{}),
       workspace_id:source.accountId||null,
       export_formats:{markdown:!!opts.md,html:!!opts.html,embedded_markdown:!!opts.embeddedMd,raw_json:!!opts.json,thinking_summaries:!!opts.thinking},
       capability_snapshot: capabilitySnapshot()
@@ -667,6 +668,8 @@
   }
 
   function currentTarget(){
+    const dot=location.pathname.match(/^\/dots\/([A-Za-z0-9_~-]+)\/?$/);
+    if(dot)return{type:'dot',dotId:dot[1]};
     // Conversation identifiers have historically been UUIDs, but the web app
     // can use opaque identifiers too. Shared links can also contain a route
     // namespace, e.g. /share/e/<id>. Detect the route structurally and use the
@@ -729,7 +732,38 @@
       if (parent && mapping[parent]) mapping[parent].children.push(id); parent = id;
     }
     setCapability('dom_fallback', 'available', 'Conversation reconstruite depuis les messages visibles.');
-    return {id:targetId||`dom-${Date.now()}`,conversation_id:targetId||`dom-${Date.now()}`,title:document.title.replace(/\s*[|·-]\s*ChatGPT.*$/i,'')||'Conversation ChatGPT',create_time:null,update_time:null,current_node:parent,mapping};
+    const conversationId=targetId||`dom-${Date.now()}`;
+    return {id:conversationId,conversation_id:conversationId,title:document.title.replace(/\s*[|·-]\s*ChatGPT.*$/i,'')||'Conversation ChatGPT',create_time:null,update_time:null,current_node:parent,mapping};
+  }
+
+  function conversationFromDotDom() {
+    const rows=[...document.querySelectorAll('main article.message-row')];
+    const mapping={}; let parent=null, n=0;
+    for(const host of rows){
+      const body=host.firstElementChild||host;
+      let text=(body.innerText||host.innerText||'').trim();
+      const extra=[];
+      for(const a of body.querySelectorAll('a[href]')){
+        const href=a.getAttribute('href')||'',label=(a.innerText||a.getAttribute('aria-label')||'link').trim();
+        if(/^sandbox:/i.test(href)&&!text.includes(href))extra.push(`[${label||'file'}](${href})`);
+        else if(/^https?:/i.test(href)&&CGX.isArchiveSafeUrl(href)&&!text.includes(href))extra.push(`[${label||'link'}](${href})`);
+      }
+      for(const img of body.querySelectorAll('img[src]')){
+        const src=img.getAttribute('src')||'';
+        if(/^https?:/i.test(src)&&CGX.isArchiveSafeUrl(src))extra.push(`![${img.getAttribute('alt')||'image'}](${src})`);
+      }
+      if(extra.length)text+=`\n\n${extra.join('\n')}`;
+      if(!text)continue;
+      const id=host.getAttribute('data-message-id')||`dot-dom-${++n}`;
+      const role=host.classList.contains('self')?'user':'assistant';
+      mapping[id]={id,parent,children:[],message:{id,author:{role},create_time:null,content:{content_type:'text',parts:[text]},metadata:{dot_dom_fallback:true}}};
+      if(parent&&mapping[parent])mapping[parent].children.push(id);
+      parent=id;
+    }
+    if(!parent)throw new Error('No Dot message rows found in the DOM.');
+    const conversationId=`dot-dom-${Date.now()}`;
+    const pageTitle=document.title.replace(/\s*[|Â·-]\s*ChatGPT.*$/i,'').trim();
+    return{id:conversationId,conversation_id:conversationId,title:pageTitle&&!/^chatgpt$|^dot$/i.test(pageTitle)?pageTitle:'Dot conversation',create_time:null,update_time:null,current_node:parent,mapping};
   }
 
   const waitForDom = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -861,7 +895,20 @@
     progressPercent(4,'Session ready.');
     let r;
     try {
-      if(target.type==='share'){
+      if(target.type==='dot'){
+        progressPercent(5,'Reading messages visible in this Dot…');
+        let conv;
+        try { conv=conversationFromDotDom(); }
+        catch(e) {
+          setCapability('dot_dom_export','unavailable',e.message);
+          throw new Error('Could not read messages displayed in this Dot. Open the Dot conversation and wait for its messages to appear before exporting.');
+        }
+        const messageCount=Object.keys(conv.mapping||{}).length;
+        setCapability('dot_dom_export','fallback','Exporting only messages rendered in the current Dot view.');
+        diag('dot.dom-export',{messageCount});
+        r=await exportConversation(conv.conversation_id,opts,'',{accountId,dot:true},conv,(p,label)=>progressPercent(5+p*0.9,label));
+        r.dotDomExport=true;
+      } else if(target.type==='share'){
         const data=await apiGet(`/backend-api/share/${encodeURIComponent(target.id)}`,accountId);
         setCapability('share_current','available');
         const conv=data.conversation||data;
@@ -871,6 +918,7 @@
           if(componentCount)diag('rich-content.dom-resolved',{items:componentCount});
         } catch(e) { checkCancelled(); diag('citations.dom-resolution-failed',{error:e}); }
         r=await exportConversation(cid,opts,'',{accountId,shared:true,shareId:target.id},conv,(p,label)=>progressPercent(5+p*0.9,label));
+        setCapability('conversation_api','available');
       } else {
         const conv=await apiGet(`/backend-api/conversation/${encodeURIComponent(target.id)}`,accountId);
         try {
@@ -878,10 +926,15 @@
           if(componentCount)diag('rich-content.dom-resolved',{items:componentCount});
         } catch(e) { checkCancelled(); diag('citations.dom-resolution-failed',{error:e}); }
         r=await exportConversation(target.id,opts,'',{accountId},conv,(p,label)=>progressPercent(5+p*0.9,label));
+        setCapability('conversation_api','available');
       }
-      setCapability('conversation_api','available');
     } catch (e) {
       checkCancelled();
+      if(target.type==='dot'){
+        diag('dot.dom-export.failed',{error:e});
+        setCapability('dot_dom_export','unavailable',e.message);
+        throw e;
+      }
       diag('conversation-api.fallback',{error:e});
       setCapability('conversation_api','unavailable',e.message);
       const conv=conversationFromDom(target.id);
@@ -899,7 +952,7 @@
       progressPercent(98,'Preparing download…');
       download(`${r.base}${suffix}`, new Blob([embedded.content], {type:'text/markdown;charset=utf-8'}));
       progressPercent(100,'Export ready.');
-      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,embeddedOnly:true};
+      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,embeddedOnly:true,dotDomExport:!!r.dotDomExport};
     }
     const markdownOnly = opts.md && !opts.html && !opts.embeddedMd && !opts.images && !opts.files && !opts.json && !opts.branches && !opts.incremental;
     if (markdownOnly) {
@@ -908,14 +961,14 @@
       progressPercent(98,'Preparing download…');
       download(`${r.base}.md`, new Blob([markdown.content], {type:'text/markdown;charset=utf-8'}));
       progressPercent(100,'Export ready.');
-      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,markdownOnly:true};
+      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,markdownOnly:true,dotDomExport:!!r.dotDomExport};
     }
     if (opts.modernEmbeddedMd) {
       progressPercent(97,'Building JEX archive…');
       checkCancelled();
       download(`${r.base}.jex`, buildJex(r.conv, r.files));
       progressPercent(100,'Export ready.');
-      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,joplin:true};
+      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,joplin:true,dotDomExport:!!r.dotDomExport};
     }
     progressPercent(96,'Building manifest…');
     r.files.push({name:'_capabilities.json',content:JSON.stringify(capabilitySnapshot(),null,2)});
@@ -924,7 +977,7 @@
     checkCancelled();
     download(`${r.base}.zip`,CGX_buildZip(r.files));
     progressPercent(100,'Export ready.');
-    return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1};
+    return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,dotDomExport:!!r.dotDomExport};
   }
 
   async function pagedOffset(pathBuilder, accountId,onPage=()=>{},maxItems=Infinity){

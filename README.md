@@ -9,6 +9,8 @@ It works with Chrome, Chromium, Edge, Firefox, and Safari on macOS without an in
 ## Features
 
 - Export the current conversation or the accessible conversation history.
+- Browse large conversation histories with adjustable pagination while scanning continues; selections persist across pages.
+- Export messages currently rendered in a ChatGPT Dot view, with a clear notice that unloaded or hidden messages may be missing.
 - Live export progress with a percentage and stage label after an export is started.
 - Downloadable privacy-conscious diagnostic log when an export fails or completes with partial errors; the latest log is kept locally so it can still be downloaded after reopening the popup.
 - Markdown, HTML, both formats, or a native JEX file for Joplin.
@@ -183,9 +185,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.63**
+Current version: **0.6.64**
 
-Version **0.6.63** adds a Safari Web Extension build and a macOS Xcode packaging helper. Safari downloads diagnostic and failure logs through the ChatGPT tab.
+Version **0.6.64** adds adjustable pagination to the conversation picker and support for exporting messages displayed in a Dot view. Dot exports may omit hidden, virtualized, or unloaded turns. Deletion is blocked until scanning completes and is not offered when exported media is missing.
 
 Version **0.6.62** preserves SVG `<text>` elements in HTML exports while continuing to strip rich-component `<text>` tags outside SVG. Markdown exports keep the note pointing to the HTML diagram.
 

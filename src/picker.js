@@ -8,7 +8,8 @@
   const PERIODS = [["any", "Any time"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 3 months"], ["365", "Last 12 months"], ["custom", "Custom dates…"]];
   const PLACES = [["all", "All locations"], ["active", "Chats"], ["pinned", "Pinned chats"], ["project", "Projects"], ["archived", "Archived"], ["shared", "Shared"]];
   const SORTS = [["recent", "Newest first"], ["oldest", "Oldest first"], ["title-asc", "Title A-Z"], ["title-desc", "Title Z-A"]];
-  const CHUNK = 150;
+  const PAGE_SIZES = [25, 50, 100, 200];
+  const DEFAULT_PAGE_SIZE = 50;
   const DAY = 86400000;
 
   const ICONS = {
@@ -47,7 +48,7 @@ button:disabled { cursor: default; opacity: .45; }
 .backdrop { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; padding: 16px; background: rgba(10,14,20,.55); animation: fade .14s ease-out; }
 @keyframes fade { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.99); } }
-.dialog { position: relative; display: grid; grid-template-rows: auto auto auto auto 1fr auto; width: min(1040px, 100%); height: min(820px, 100%); overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--bg); box-shadow: var(--shadow); animation: rise .16s ease-out; }
+.dialog { position: relative; display: grid; grid-template-rows: auto auto auto auto 1fr auto auto; width: min(1040px, 100%); height: min(820px, 100%); overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--bg); box-shadow: var(--shadow); animation: rise .16s ease-out; }
 
 .head { display: flex; align-items: flex-start; gap: 16px; padding: 20px 22px 14px; }
 .head > div { flex: 1; min-width: 0; }
@@ -100,7 +101,10 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 .empty strong { color: var(--ink); font-size: 15px; }
 .spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.more { padding: 14px; color: var(--muted); font-size: 12.5px; text-align: center; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; min-height: 48px; padding: 6px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+.pager button { min-width: 82px; height: 32px; }
+.pager select { height: 32px; }
+.page-size { display: inline-flex; align-items: center; gap: 6px; }
 
 .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 14px 22px; border-top: 1px solid var(--line); background: var(--bg); }
 .foot-left { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 6px 18px; min-width: 0; }
@@ -187,8 +191,13 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     <div class="list">
       <ul class="rows" aria-label="Conversations"></ul>
       <div class="empty" hidden></div>
-      <div class="more" hidden></div>
     </div>
+    <nav class="pager" aria-label="Conversation pages">
+      <button class="ghost previous" type="button">Previous</button>
+      <span class="page-info" aria-live="polite"></span>
+      <button class="ghost next" type="button">Next</button>
+      <label class="page-size">Per page <select class="page-size-select" aria-label="Conversations per page">${PAGE_SIZES.map((size) => `<option value="${size}"${size === DEFAULT_PAGE_SIZE ? " selected" : ""}>${size}</option>`).join("")}</select></label>
+    </nav>
     <footer class="foot">
       <div class="foot-left idle-only">
         <span class="count">Nothing selected</span>
@@ -219,7 +228,8 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 </div>`;
 
   let host = null, root = null, el = {};
-  let items = [], filtered = [], rendered = 0;
+  let items = [], filtered = [];
+  let page = 0, pageSize = DEFAULT_PAGE_SIZE;
   let listComplete = false;
   let actionBusy = false;
   const selected = new Set();
@@ -272,7 +282,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       place: q(".place"), sort: q(".sort"), refresh: q(".refresh"),
       selbar: q(".selbar"), all: q(".all"), allLabel: q(".all-label"), selInfo: q(".sel-info"), views: [...root.querySelectorAll(".views button")],
       banner: q(".banner"), bannerMsg: q(".banner .msg"), bannerAction: q(".banner-action"), bannerClose: q(".banner-close"),
-      list: q(".list"), rows: q(".rows"), empty: q(".empty"), more: q(".more"),
+      list: q(".list"), rows: q(".rows"), empty: q(".empty"), pager: q(".pager"), previous: q(".previous"), next: q(".next"), pageInfo: q(".page-info"), pageSize: q(".page-size-select"),
       idle: [...root.querySelectorAll(".idle-only")], count: q(".count"), format: q(".format"), del: q(".delete"), exp: q(".export"),
       run: q(".run"), runLabel: q(".run .run-label"), runBar: q(".run .bar"), hide: q(".hide"), cancel: q(".cancel"),
       confirm: q(".confirm"), confirmTitle: q("#cgx-confirm-title"), note: q(".note"), warn: q(".warn"), preview: q(".preview"),
@@ -290,6 +300,9 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     root.querySelector(".pill-close").addEventListener("click", () => { el.pill.hidden = true; pillAction = null; });
     el.hide.addEventListener("click", close);
     el.refresh.addEventListener("click", () => load(true));
+    el.previous.addEventListener("click", () => changePage(page - 1));
+    el.next.addEventListener("click", () => changePage(page + 1));
+    el.pageSize.addEventListener("change", () => { pageSize = Number(el.pageSize.value) || DEFAULT_PAGE_SIZE; page = 0; applyFilters(); });
     el.search.addEventListener("input", applyFilters);
     el.period.addEventListener("change", () => { el.custom.hidden = el.period.value !== "custom"; applyFilters(); });
     for (const input of [el.from, el.to, el.place, el.sort]) input.addEventListener("change", applyFilters);
@@ -324,9 +337,6 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       runDelete(keys);
     });
 
-    el.list.addEventListener("scroll", () => {
-      if (el.list.scrollTop + el.list.clientHeight > el.list.scrollHeight - 300) renderMore();
-    });
     el.rows.addEventListener("mousedown", (event) => { shiftHeld = event.shiftKey; if (event.shiftKey) event.preventDefault(); });
     el.rows.addEventListener("click", onRowClick);
     el.rows.addEventListener("keydown", (event) => { shiftHeld = event.shiftKey; });
@@ -384,7 +394,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       renderEmpty("Busy", "An export started from the extension popup is still running.");
       return;
     }
-    if (force) { items = []; filtered = []; rendered = 0; selected.clear(); reviewMode = false; }
+    if (force) { items = []; filtered = []; page = 0; selected.clear(); reviewMode = false; }
     listComplete = false;
     setPhase("loading");
     el.banner.hidden = true;
@@ -395,7 +405,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       const cancelled = result.cancelled;
       showBanner(cancelled ? "Scan cancelled. Partial results remain visible; refresh to complete the list." : `Could not load your conversations: ${result.error || "unknown error"}`, cancelled ? "" : "error", "Try again", () => load(true));
       if (items.length) applyFilters(true);
-      else renderEmpty(cancelled ? "Scan cancelled" : "Nothing to show", cancelled ? "Click Refresh to scan again." : "Reload the ChatGPT tab if this keeps happening.");
+      else renderEmpty(cancelled ? "Scan cancelled" : "Could not load conversations", cancelled ? "Click Refresh to scan again." : "Reload the ChatGPT tab if this keeps happening.");
       finish(cancelled ? "Scan cancelled." : "Scan failed. Open to see why.");
       return;
     }
@@ -412,7 +422,10 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 
   function applyFilters(preservePosition = false) {
     const oldScrollTop = preservePosition ? el.list.scrollTop : 0;
-    const oldRendered = preservePosition ? rendered : 0;
+    const active = preservePosition ? root.activeElement : null;
+    const activeRowKey = active?.closest(".row")?.dataset.key;
+    const activeControl = active?.matches("a") ? "a" : "input";
+    if (!preservePosition) page = 0;
     const query = el.search.value.trim().toLocaleLowerCase();
     let from = -Infinity, to = Infinity;
     if (el.period.value === "custom") {
@@ -445,18 +458,48 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     });
     el.views.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.view === view)));
     el.rows.replaceChildren();
-    rendered = 0;
-    el.list.scrollTop = oldScrollTop;
+    const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+    page = Math.max(0, Math.min(page, pageCount - 1));
+    const activeIndex = activeRowKey ? filtered.findIndex((item) => item.key === activeRowKey) : -1;
+    if (activeIndex >= 0) page = Math.floor(activeIndex / pageSize);
     if (!filtered.length) {
       if (!items.length) renderEmpty("No conversations found", "This account has no conversations to export.");
       else if (view === "selected") renderEmpty("Nothing selected yet", "Switch back to All and tick the conversations you want.");
       else renderEmpty("No match", "Try another search, period or location.");
     } else {
       el.empty.hidden = true;
-      renderMore();
-      while (rendered < Math.min(filtered.length, Math.max(oldRendered, CHUNK))) renderMore();
+      renderPage();
     }
+    el.list.scrollTop = oldScrollTop;
+    if (activeRowKey) {
+      const row = [...el.rows.children].find((item) => item.dataset.key === activeRowKey);
+      const control = row?.querySelector(activeControl) || row?.querySelector("input");
+      if (control && !control.disabled) control.focus({ preventScroll: true });
+      else el.search.focus({ preventScroll: true });
+    }
+    paintPager();
     paintSelection();
+  }
+
+  function changePage(nextPage) {
+    const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const boundedPage = Math.max(0, Math.min(nextPage, pageCount - 1));
+    if (boundedPage === page) return;
+    page = boundedPage;
+    el.list.scrollTop = 0;
+    el.rows.replaceChildren();
+    renderPage();
+    paintPager();
+    paintSelection();
+  }
+
+  function paintPager() {
+    const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+    el.pager.hidden = !filtered.length;
+    el.previous.disabled = page <= 0;
+    el.next.disabled = page >= pageCount - 1;
+    const scanStatus = listComplete ? "in total" : phase === "loading" ? "loaded so far · scan continues" : "loaded so far · scan incomplete";
+    el.pageInfo.textContent = filtered.length ? `Page ${fmtNumber(page + 1)} of ${fmtNumber(pageCount)} · ${fmtNumber(filtered.length)} ${scanStatus}` : "";
   }
 
   function isDeletedItem(item) {
@@ -465,7 +508,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 
   function renderEmpty(title, text, hint = "") {
     el.rows.replaceChildren();
-    el.more.hidden = true;
+    el.pager.hidden = true;
     el.empty.hidden = false;
     el.empty.replaceChildren();
     const box = document.createElement("div");
@@ -481,11 +524,11 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     el.empty.appendChild(box);
   }
 
-  function renderMore() {
-    if (rendered >= filtered.length) return;
+  function renderPage() {
     const fragment = document.createDocumentFragment();
     const accounts = new Set(items.map((item) => item.accountId || ""));
-    for (const item of filtered.slice(rendered, rendered + CHUNK)) {
+    const start = page * pageSize;
+    for (const item of filtered.slice(start, start + pageSize)) {
       const row = document.createElement("li");
       row.className = "row";
       row.dataset.key = item.key;
@@ -522,10 +565,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       row.appendChild(link);
       fragment.appendChild(row);
     }
-    rendered = Math.min(filtered.length, rendered + CHUNK);
     el.rows.appendChild(fragment);
-    el.more.hidden = rendered >= filtered.length;
-    el.more.textContent = `Showing ${fmtNumber(rendered)} of ${fmtNumber(filtered.length)}${!listComplete ? " loaded so far" : ""}. Scroll for more`;
     paintRows();
   }
 
@@ -563,8 +603,8 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     el.all.checked = filtered.length > 0 && shownSelected === filtered.length;
     el.all.indeterminate = shownSelected > 0 && shownSelected < filtered.length;
     el.all.disabled = !filtered.length || phase === "running" || actionBusy;
-    const filteredOut = filtered.length !== items.length && view === "all";
-    el.allLabel.textContent = !filtered.length ? "Select all" : `Select all ${fmtNumber(filtered.length)}${filteredOut ? " shown" : ""}`;
+    el.allLabel.textContent = !filtered.length ? "Select results"
+      : `Select all ${fmtNumber(filtered.length)} ${listComplete ? "matching" : "loaded matching"} results`;
     el.selInfo.replaceChildren();
     if (selected.size) {
       el.selInfo.append(`${fmtNumber(selected.size)} selected${!listComplete ? ` · ${fmtNumber(items.length)} loaded; ${phase === "loading" ? "scan continues" : "scan incomplete"}` : ""} · `);
@@ -594,7 +634,8 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       el.count.appendChild(small);
     }
     el.exp.disabled = !n || phase === "running" || actionBusy || (!listComplete && !items.length);
-    el.del.disabled = !n || phase === "running" || actionBusy || (!listComplete && !items.length);
+    el.del.disabled = !n || phase !== "idle" || actionBusy || !listComplete;
+    el.del.title = !listComplete ? "Deletion is unavailable until the scan finishes." : "";
     el.format.disabled = actionBusy;
     el.exp.querySelector("span").textContent = n ? `Export ${plural(n, "conversation")}` : "Export";
     el.exp.title = n ? `Download as ${FORMAT_LABELS[format]}` : "Tick at least one conversation first";
@@ -684,6 +725,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
   let confirmState = null;
 
   function openConfirm(mode, keys, exportInfo = "") {
+    if (!listComplete || phase !== "idle" || actionBusy) return;
     const wanted = new Set(keys);
     const chosen = items.filter((item) => wanted.has(item.key));
     if (!chosen.length || phase === "running") return;
@@ -772,14 +814,20 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       if (exp.failed) { problem = true; lines.push(`${plural(exp.failed, "conversation")} could not be exported (see the _erreurs.txt file in the archive). They will not be offered for deletion.`); }
       if (exp.imageFailures) lines.push(`${plural(exp.imageFailures, "image")} could not be downloaded and stayed as links.`);
       if (exp.fileFailures) lines.push(`${plural(exp.fileFailures, "file")} could not be downloaded.`);
+      if (exp.imageFailures || exp.fileFailures) {
+        problem = true;
+        exportedKeys = [];
+        lines.push("Deletion is not offered because the backup is missing media.");
+      }
     } else {
       problem = true;
       lines.push(`Export did not complete${result.exportError ? `: ${result.exportError}` : "."} Nothing can be deleted.`);
     }
     const offerDelete = () => openConfirm("after-export", exportedKeys,
       `${lines[0]}\nOpen the downloaded file and make sure it is complete before deleting. Only the conversations exported successfully are listed below.`);
-    showBanner(lines.join("\n"), problem ? "error" : "ok", exportedKeys.length ? `Delete these ${fmtNumber(exportedKeys.length)} from ChatGPT…` : "", exportedKeys.length ? offerDelete : null, true);
-    if (thenAskToDelete && exportedKeys.length) {
+    const canOfferDelete = listComplete && phase === "idle" && exportedKeys.length > 0;
+    showBanner(lines.join("\n"), problem ? "error" : "ok", canOfferDelete ? `Delete these ${fmtNumber(exportedKeys.length)} from ChatGPT…` : "", canOfferDelete ? offerDelete : null, true);
+    if (thenAskToDelete && canOfferDelete) {
       if (open) offerDelete();
       else if (!globalThis.CGX_core.isListing()) finish("Backup exported. Open to confirm the deletion.");
       return;
@@ -788,6 +836,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
   }
 
   async function runDelete(keys) {
+    if (!listComplete || phase !== "idle" || actionBusy) return;
     const result = await runJob(keys.map((key) => ({ key, action: "delete" })));
     if (!result) return;
     const deletes = result.deleteResults || [];

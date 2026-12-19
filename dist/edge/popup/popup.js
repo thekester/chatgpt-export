@@ -307,6 +307,7 @@ function setBusy(b) {
   btnCancel.disabled = false;
   btnCancel.textContent = "Cancel export";
   refreshButtons();
+  if (b) $("job").scrollIntoView({ block: "nearest" });
 }
 
 btnCancel.addEventListener("click", async () => {
@@ -581,6 +582,7 @@ async function run(type, optionOverrides = {}) {
     let text = r.joplinHistory
       ? `${r.count} conversations exported as notes in one JEX notebook. Import the single JEX file into Joplin.`
       : (r.joplin ? "Joplin JEX export ready. Import it with File > Import > JEX." : (r.count > 1 ? `${r.count} conversations exported.` : "Conversation exported."));
+    if (r.dotDomExport) text += " Dot export uses messages currently rendered in the view and may be incomplete.";
     if (r.failed) text += r.joplinHistory ? ` ${r.failed} failed; see the downloaded errors report and diagnostic log.` : ` ${r.failed} failed; see _erreurs.txt.`;
     updateFailureLog(r.failureDetails);
     if (r.imageFailures) text += ` ${r.imageFailures} image(s) could not be downloaded; kept as remote links.`;
