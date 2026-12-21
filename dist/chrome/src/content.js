@@ -34,6 +34,7 @@
   let lastExportState = null;
   let liveFailureDetails = [];
   let lastProgressFailureCount = 0;
+  let allDownloadsVerified = true;
   let rateLimitUntil = 0;
   let managerListCache = null;
   let pendingDeletion = null;
@@ -44,12 +45,12 @@
   async function jobSleep(ms){const end=Date.now()+Math.max(0,ms);while(Date.now()<end){checkCancelled();await sleep(Math.min(150, end-Date.now()));}checkCancelled();}
   const capabilityState = {};
   const diagnosticEvents = [];
-  const DIAGNOSTIC_LIMIT = 250;
+  const DIAGNOSTIC_LIMIT = 1000;
 
   function redactDiagnosticText(value) {
     return String(value == null ? '' : value)
       .replace(/Bearer\s+[A-Za-z0-9._~-]+/gi, 'Bearer <redacted>')
-      .replace(/([?&](?:access_token|token|auth|key|signature|sig)=)[^&#\s]+/gi, '$1<redacted>')
+      .replace(/([?&](?:access_token|token|auth|key|signature|sig|sandbox_path|message_id|conversation_id)=)[^&#\s]*/gi, '$1<redacted>')
       .replace(/(\/(?:conversation|share|files(?:\/download)?)\/)[A-Za-z0-9_-]{8,}/gi, '$1<id>')
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>');
   }
@@ -79,7 +80,7 @@
   function resetDiagnostics(kind, opts = null) {
     diagnosticEvents.length=0;
     diag('export.start',{kind, options:opts ? {
-      format:opts.format||null, md:!!opts.md, html:!!opts.html, images:!!opts.images, files:!!opts.files, json:!!opts.json,
+      format:opts.format||null, rawOnly:!!opts.rawOnly, md:!!opts.md, html:!!opts.html, images:!!opts.images, files:!!opts.files, json:!!opts.json,
       thinking:!!opts.thinking, embeddedMd:!!opts.embeddedMd, modernEmbeddedMd:!!opts.modernEmbeddedMd, branches:!!opts.branches,
       incremental:!!opts.incremental, checksums:!!opts.checksums, partSizeMB:opts.partSizeMB
     }:null});
@@ -119,9 +120,9 @@
   function capabilitySnapshot() { return JSON.parse(JSON.stringify(capabilityState)); }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  async function getSession(force = false) {
+  async function getSession(force = false, signal = jobAbortController && jobAbortController.signal) {
     if (sessionCache && !force) return sessionCache;
-    const res = await pageFetch('/api/auth/session', {credentials:'include', cache:'no-store'});
+    const res = await pageFetch('/api/auth/session', {credentials:'include', cache:'no-store', signal});
     if (!res.ok) throw new Error(`Session not found (HTTP ${res.status}). Sign in to ChatGPT again.`);
     const data = await res.json();
     // Certains workspaces utilisent surtout les cookies de session. Le Bearer token est
@@ -161,20 +162,26 @@
     const date=Date.parse(value);
     return Number.isFinite(date)?Math.max(0,date-Date.now()):null;
   }
-  async function waitForRateLimit() {
-    while(rateLimitUntil>Date.now()){checkCancelled();await sleep(Math.min(250,rateLimitUntil-Date.now()));}
+  async function waitForRateLimit(signal = jobAbortController && jobAbortController.signal) {
+    while(rateLimitUntil>Date.now()){
+      checkCancelled();
+      if(signal&&signal.aborted)throw signal.reason||new DOMException('The operation was aborted.','AbortError');
+      await sleep(Math.min(250,rateLimitUntil-Date.now()));
+    }
     checkCancelled();
+    if(signal&&signal.aborted)throw signal.reason||new DOMException('The operation was aborted.','AbortError');
   }
   async function authFetch(url, attempt = 0, accountId = null, allowAccountFallback = true, fetchOptions = {}) {
     checkCancelled();
-    await waitForRateLimit();
+    const signal=fetchOptions.signal||(jobAbortController&&jobAbortController.signal);
+    await waitForRateLimit(signal);
     checkCancelled();
-    const session = await getSession();
+    const session = await getSession(false,signal);
     const headers = {Accept:'*/*'};
     if (session.accessToken) headers.Authorization = `Bearer ${session.accessToken}`;
     if (accountId) headers['ChatGPT-Account-ID'] = accountId;
     Object.assign(headers, fetchOptions.headers || {});
-    const requestOptions={credentials:'include',cache:'no-store',...fetchOptions,headers,signal:jobAbortController?jobAbortController.signal:fetchOptions.signal};
+    const requestOptions={credentials:'include',cache:'no-store',...fetchOptions,headers,signal};
     let res = await pageFetch(url, requestOptions);
     checkCancelled();
     if (res.status === 429) {
@@ -184,7 +191,7 @@
       diag(attempt<6?'api.retry':'api.retry_exhausted',{status:429,attempt:attempt+1,max_retries:6,delay_ms:delayMs,retry_after:res.headers&&res.headers.get('Retry-After'),url});
       if(attempt<6)return authFetch(url,attempt+1,accountId,allowAccountFallback,fetchOptions);
     }
-    if (res.status === 401 && attempt === 0) { await getSession(true); return authFetch(url, 1, accountId, allowAccountFallback, fetchOptions); }
+    if (res.status === 401 && attempt === 0) { await getSession(true,signal); return authFetch(url, 1, accountId, allowAccountFallback, fetchOptions); }
     // On some personal/Business accounts, the explicit account header may be
     // rejected even though the cookie already points to the correct workspace. Retry without it.
     if (accountId && allowAccountFallback && (res.status === 403 || res.status === 404)) {
@@ -210,51 +217,117 @@
   async function resolveAsset(fileId, convId, accountId) {
     const id = String(fileId || '').replace(/^file-service:\/\//, '');
     const variants = [
-      `/backend-api/files/download/${encodeURIComponent(id)}?conversation_id=${encodeURIComponent(convId)}&inline=false`,
-      `/backend-api/files/download/${encodeURIComponent(id)}?conversation_id=${encodeURIComponent(convId)}`,
-      `/backend-api/files/${encodeURIComponent(id)}/download?conversation_id=${encodeURIComponent(convId)}`
+      {endpoint:'files/download?inline=false',path:`/backend-api/files/download/${encodeURIComponent(id)}?conversation_id=${encodeURIComponent(convId)}&inline=false`},
+      {endpoint:'files/download',path:`/backend-api/files/download/${encodeURIComponent(id)}?conversation_id=${encodeURIComponent(convId)}`},
+      {endpoint:'files/id/download',path:`/backend-api/files/${encodeURIComponent(id)}/download?conversation_id=${encodeURIComponent(convId)}`}
     ];
     let last = null;
-    for (const path of variants) {
+    for (let index=0;index<variants.length;index++) {
       checkCancelled();
+      const {endpoint,path}=variants[index];
       const r = await tryApiGet(path, accountId, 'file_asset_download');
-      if (!r.ok) { last = r.error; continue; }
+      if (!r.ok) {
+        last = r.error;
+        diag('asset.resolve.attempt',{number:index+1,endpoint,http_status:r.status||r.error&&r.error.status||null,result:'request_failed',error_code:r.error&&r.error.code||(r.status?`http_${r.status}`:(r.error&&r.error.name||'request_error').toLowerCase())});
+        continue;
+      }
       const u = r.data && (r.data.download_url || r.data.url || r.data.signed_url);
-      if (u) return new URL(u, location.origin).href;
+      if (u) {
+        let host=null; try { host=new URL(u,location.origin).hostname; } catch(_) {}
+        diag('asset.resolve.attempt',{number:index+1,endpoint,http_status:r.status||200,result:'download_url_found',host});
+        return new URL(u, location.origin).href;
+      }
+      const error=new Error('Asset response has no download URL'); error.code='asset_missing_download_url';
+      diag('asset.resolve.attempt',{number:index+1,endpoint,http_status:r.status||200,result:'download_url_missing',error_code:error.code});
+      last=error;
     }
+    diag('asset.resolve.failed',{attempts:variants.length,last_http_status:last&&last.status||null,last_error_code:last&&last.code||(last&&last.status?`http_${last.status}`:'asset_resolve_failed')});
     throw last || new Error('Download URL is missing');
+  }
+
+  function candidateDiagnostic(candidate) {
+    if (typeof candidate !== 'string') return {source_kind:'invalid'};
+    if (candidate.startsWith('sandbox:')) return {source_kind:'sandbox'};
+    if (candidate.startsWith('asset:')) return {source_kind:'asset'};
+    try { const url=new URL(candidate,location.origin); return {source_kind:url.origin===location.origin?'chatgpt_url':'external_url',host:url.hostname||null}; }
+    catch(_) { return {source_kind:'invalid'}; }
+  }
+
+  function fileExtensionHint(name) {
+    const match=String(name||'').match(/\.([a-z0-9]{1,8})$/i);
+    return match?match[1].toLowerCase():null;
   }
 
   async function fetchSandboxBytes(convId, messageId, sandboxPath, accountId) {
     if (!sandboxPath) throw new Error('sandbox_path absent');
-    const qs = new URLSearchParams({sandbox_path:String(sandboxPath).replace(/^sandbox:/,'' )});
+    const conversationId=String(convId||'').trim();
+    if (!conversationId) {
+      const error=new Error('Sandbox download requires a conversation ID, but none was available.');
+      error.code='sandbox_missing_conversation_id';
+      diag('sandbox.download.skipped',{reason:error.code,file_context_present:!!messageId});
+      throw error;
+    }
+    const cleanSandboxPath=String(sandboxPath).replace(/^sandbox:/,'').trim();
+    if (!cleanSandboxPath) throw new Error('sandbox_path absent');
+    const qs = new URLSearchParams({sandbox_path:cleanSandboxPath});
     if (messageId) qs.set('message_id', messageId);
-    const base = `/backend-api/conversation/${encodeURIComponent(convId)}`;
+    const base = `/backend-api/conversation/${encodeURIComponent(conversationId)}`;
     const variants = [
-      `${base}/download_from_sandbox/v2?${qs}`,
-      `${base}/interpreter/download?${qs}`,
-      `${base}/download_from_sandbox?${qs}`
+      {endpoint:'download_from_sandbox/v2',path:`${base}/download_from_sandbox/v2?${qs}`},
+      {endpoint:'interpreter/download',path:`${base}/interpreter/download?${qs}`},
+      {endpoint:'download_from_sandbox',path:`${base}/download_from_sandbox?${qs}`}
     ];
     let last = null;
-    for (const path of variants) {
+    const attempts=[];
+    for (let index=0;index<variants.length;index++) {
+      const {endpoint,path}=variants[index];
+      const attempt={number:index+1,endpoint,file_context_present:!!messageId};
       try {
         const res = await authFetch(path, 0, accountId);
         const type = res.headers.get('content-type') || '';
+        attempt.endpoint_http_status=res.status;
+        attempt.http_status=res.status;
+        attempt.mime_type=type.split(';')[0].trim().toLowerCase()||null;
+        attempt.header_length_bytes=Number(res.headers.get('content-length'))||null;
+        if (!res.ok) {
+          const error=new Error(`HTTP ${res.status}`);
+          error.status=res.status;
+          throw error;
+        }
         if (/application\/json/i.test(type)) {
           const data = await res.json();
           const u = data && (data.download_url || data.url || data.signed_url);
-          if (!u) throw new Error('Sandbox response has no download_url');
+          if (!u) { const error=new Error('Sandbox response has no download_url'); error.code='sandbox_missing_download_url'; throw error; }
           const out = await fetchBytes(u, accountId);
-          setCapability('sandbox_download', 'available', path.split('?')[0]);
-          return out;
+          attempt.download_http_status=out.status||null;
+          attempt.received_bytes=out.bytes.byteLength;
+          attempt.result='downloaded';
+          attempts.push(attempt);
+          diag('sandbox.download.attempt',attempt);
+          setCapability('sandbox_download', 'available', endpoint);
+          return {...out,download:{source:'sandbox',endpoint,http_status:out.status||res.status,endpoint_http_status:res.status,endpoint_content_type:type.split(';')[0].trim().toLowerCase()||null,endpoint_content_length:attempt.header_length_bytes,content_type:out.type||type,content_length:out.contentLength||null,received_bytes:out.bytes.byteLength,attempts:attempts.length,endpoint_attempts:attempts.map(({number,endpoint,http_status,endpoint_http_status,download_http_status,mime_type,header_length_bytes,received_bytes,error_code,result})=>({number,endpoint,http_status,endpoint_http_status,download_http_status,mime_type,header_length_bytes,received_bytes,error_code,result}))}};
         }
         const bytes = new Uint8Array(await res.arrayBuffer());
         if (!bytes.length) throw new Error('Fichier sandbox vide');
-        setCapability('sandbox_download', 'available', path.split('?')[0]);
-        return {type, bytes};
-      } catch (e) { checkCancelled(); last = e; }
+        attempt.received_bytes=bytes.byteLength;
+        attempt.result='downloaded';
+        attempts.push(attempt);
+        diag('sandbox.download.attempt',attempt);
+        setCapability('sandbox_download', 'available', endpoint);
+        return {type,bytes,status:res.status,contentLength:attempt.header_length_bytes,download:{source:'sandbox',endpoint,http_status:res.status,endpoint_http_status:res.status,endpoint_content_type:type.split(';')[0].trim().toLowerCase()||null,endpoint_content_length:attempt.header_length_bytes,content_type:type,content_length:attempt.header_length_bytes,received_bytes:bytes.byteLength,attempts:attempts.length,endpoint_attempts:attempts.map(({number,endpoint,http_status,endpoint_http_status,download_http_status,mime_type,header_length_bytes,received_bytes,error_code,result})=>({number,endpoint,http_status,endpoint_http_status,download_http_status,mime_type,header_length_bytes,received_bytes,error_code,result}))}};
+      } catch (e) {
+        checkCancelled();
+        if(e.status&&attempt.endpoint_http_status)attempt.download_http_status=e.status;
+        else attempt.http_status=e.status||attempt.http_status||null;
+        attempt.error_code=e.code||(e.status?`http_${e.status}`:(e.name||'download_error').toLowerCase());
+        attempt.result='failed';
+        attempts.push(attempt);
+        diag('sandbox.download.attempt',attempt);
+        last = e;
+      }
     }
-    setCapability('sandbox_download', 'unavailable', last && last.message);
+    diag('sandbox.download.failed',{attempts:attempts.length,file_context_present:!!messageId,last_http_status:last&&last.status||null,last_error_code:last&&last.code||(last&&last.status?`http_${last.status}`:'download_error')});
+    setCapability('sandbox_download', 'unavailable', last && (last.code||`HTTP ${last.status||'error'}`));
     throw last || new Error('Sandbox download unavailable');
   }
 
@@ -263,11 +336,11 @@
     if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('Unsupported asset URL protocol');
     if (u.origin === location.origin) {
       const res = await authFetch(u.href, 0, accountId);
-      return {type:res.headers.get('content-type')||'', bytes:new Uint8Array(await res.arrayBuffer())};
+      return {type:res.headers.get('content-type')||'', bytes:new Uint8Array(await res.arrayBuffer()),status:res.status,contentLength:Number(res.headers.get('content-length'))||null};
     }
     const r = await api.runtime.sendMessage({type:'cgx-fetch', url:u.href});
-    if (!r || !r.ok) { const e=new Error((r && r.error) || 'Download failed'); diag('external-media.error',{host:u.hostname,error:e}); throw e; }
-    return {type:r.type||'', bytes:b64ToBytes(r.data)};
+    if (!r || !r.ok) { const e=new Error((r && r.error) || 'Download failed'); e.status=r&&r.status||null; diag('external-media.error',{host:u.hostname,error:e}); throw e; }
+    return {type:r.type||'', bytes:b64ToBytes(r.data),status:r.status||null,contentLength:r.contentLength||null};
   }
 
   function cleanFilename(name, fallback='file') {
@@ -281,6 +354,78 @@
     const m=String(name||url).match(/\.([a-z0-9]{1,8})(?:[?#]|$)/i);
     return m ? m[1].toLowerCase() : 'bin';
   }
+
+  function sniffMime(bytes) {
+    const starts=(signature,offset=0)=>signature.every((byte,index)=>bytes[offset+index]===byte);
+    const ascii=(start,end)=>String.fromCharCode(...bytes.subarray(start,Math.min(end,bytes.length)));
+    if(bytes.length>=8&&starts([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))return 'image/png';
+    if(bytes.length>=3&&starts([0xff,0xd8,0xff]))return 'image/jpeg';
+    if(bytes.length>=6&&['GIF87a','GIF89a'].includes(ascii(0,6)))return 'image/gif';
+    if(bytes.length>=12&&ascii(0,4)==='RIFF'&&ascii(8,12)==='WEBP')return 'image/webp';
+    if(bytes.length>=12&&ascii(4,8)==='ftyp'&&/^(?:avif|avis)$/.test(ascii(8,12)))return 'image/avif';
+    if(bytes.length>=5&&ascii(0,5)==='%PDF-')return 'application/pdf';
+    if(bytes.length>=4&&starts([0x50,0x4b])&&[0x03,0x05,0x07].includes(bytes[2])){
+      // Office documents are ZIP containers. Read central-directory filenames
+      // to distinguish DOCX/XLSX/PPTX from an ordinary ZIP without unpacking it.
+      for(let i=0;i+46<=bytes.length;i++){
+        if(!starts([0x50,0x4b,0x01,0x02],i))continue;
+        const view=new DataView(bytes.buffer,bytes.byteOffset+i,bytes.byteLength-i);
+        const nameLength=view.getUint16(28,true),extraLength=view.getUint16(30,true),commentLength=view.getUint16(32,true);
+        if(i+46+nameLength+extraLength+commentLength>bytes.length)continue;
+        const name=new TextDecoder().decode(bytes.subarray(i+46,i+46+nameLength));
+        if(name==='word/document.xml')return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        if(name==='xl/workbook.xml')return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        if(name==='ppt/presentation.xml')return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+        i+=45+nameLength+extraLength+commentLength;
+      }
+      return 'application/zip';
+    }
+    const prefix=ascii(0,Math.min(512,bytes.length)).replace(/^\uFEFF/,'').trimStart();
+    if(/^(?:<\?xml[^>]*>\s*)?<svg(?:\s|>)/i.test(prefix))return 'image/svg+xml';
+    return '';
+  }
+
+  function validateDownloadedFile(bytes,type,name,url,expectedSize=null,expectedKind=null) {
+    const mime=String(type||'').split(';')[0].trim().toLowerCase();
+    let path=''; try { path=new URL(url,location.origin).pathname.toLowerCase(); } catch(_) {}
+    const ext=(String(name||'').match(/\.([a-z0-9]{1,8})$/i)||path.match(/\.([a-z0-9]{1,8})$/i)||[])[1]?.toLowerCase()||'';
+    const starts=(signature)=>signature.every((byte,index)=>bytes[index]===byte);
+    const sniffedKind=bytes.length>=8&&starts([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])?'png':bytes.length>=3&&starts([0xff,0xd8,0xff])?'jpeg':bytes.length>=6&&['GIF87a','GIF89a'].includes(String.fromCharCode(...bytes.subarray(0,6)))?'gif':bytes.length>=5&&String.fromCharCode(...bytes.subarray(0,5))==='%PDF-'?'pdf':bytes.length>=4&&starts([0x50,0x4b])&&([0x03,0x05,0x07].includes(bytes[2]))?'zip':null;
+    const kindByExtension={pdf:'pdf',png:'png',jpg:'jpeg',jpeg:'jpeg',zip:'zip',gif:'gif'};
+    const kindByMime={'application/pdf':'pdf','image/png':'png','image/jpeg':'jpeg','application/zip':'zip','application/x-zip-compressed':'zip','image/gif':'gif'};
+    const detectedKind=kindByExtension[ext]||kindByMime[mime]||sniffedKind;
+    const imageExpected=expectedKind==='image';
+    const kind=detectedKind;
+    let signatureValid=null;
+    if (kind==='pdf') signatureValid=bytes.length>=5&&String.fromCharCode(...bytes.subarray(0,5))==='%PDF-';
+    else if (kind==='png') signatureValid=bytes.length>=8&&starts([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    else if (kind==='jpeg') signatureValid=bytes.length>=3&&starts([0xff,0xd8,0xff]);
+    else if (kind==='zip') signatureValid=bytes.length>=4&&starts([0x50,0x4b])&&([0x03,0x05,0x07].includes(bytes[2]));
+    else if (kind==='gif') signatureValid=bytes.length>=6&&['GIF87a','GIF89a'].includes(String.fromCharCode(...bytes.subarray(0,6)));
+    const isHtml=/^text\/html(?:$|;)/i.test(mime);
+    const isJson=/^application\/(?:[a-z0-9.-]+\+)?json$/i.test(mime);
+    const htmlOrJsonError=(isHtml&&ext!=='html')||(isJson&&ext!=='json');
+    const nonImageResponse=imageExpected&&!/^image\//i.test(mime)&&!['png','jpeg','gif'].includes(detectedKind);
+    if (htmlOrJsonError||nonImageResponse) {
+      const error=new Error(`Downloaded content type ${mime||'unknown'} does not match the expected ${imageExpected?'image':kind||'file'} content.`);
+      error.code='download_content_type_mismatch';
+      throw error;
+    }
+    if (signatureValid===false) {
+      const error=new Error(`Downloaded bytes do not match the expected ${kind} file signature.`);
+      error.code='download_signature_mismatch';
+      throw error;
+    }
+    const hasExpectedSize=expectedSize!==undefined&&expectedSize!==null&&expectedSize!==''&&Number.isSafeInteger(Number(expectedSize))&&Number(expectedSize)>=0;
+    const sizeMatch=hasExpectedSize?bytes.byteLength===Number(expectedSize):null;
+    if (sizeMatch===false) {
+      const error=new Error(`Downloaded file size (${bytes.byteLength} bytes) does not match the reliable metadata size (${Number(expectedSize)} bytes).`);
+      error.code='download_size_mismatch';
+      throw error;
+    }
+    return {signature_valid:signatureValid,size_match:sizeMatch,expected_bytes:sizeMatch===null?null:Number(expectedSize)};
+  }
+  const errorHttpStatus=(error)=>error&&error.status||Number(String(error&&error.message||'').match(/\bHTTP\s+(\d{3})\b/i)?.[1])||null;
 
   function mimeFor(type, url='', name='') {
     const t=String(type||'').split(';')[0].trim().toLowerCase();
@@ -362,20 +507,35 @@
 
   async function collectImages(ctx, convId, enabled, prefix, accountId, onProgress=null) {
     const map=new Map(), files=[]; let failed=0;
+    if(!enabled&&ctx.images.length) diag('image.download.skipped',{count:ctx.images.length,reason:'option_disabled'});
     for (let i=0;i<ctx.images.length;i++) {
       checkCancelled();
       const img=ctx.images[i]; let target=null;
-      if (enabled) for (const cand of img.candidates) try {
-        const url=cand.startsWith('asset:') ? await resolveAsset(cand.slice(6),convId,accountId) : cand;
-        const {type,bytes}=await fetchBytes(url, accountId);
-        if (!bytes.length) throw new Error('Empty file');
-        const ext=extensionFor(type,url);
-        const name=`images/img-${String(i+1).padStart(3,'0')}.${ext}`;
-        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name)}); target=name; break;
-      } catch(e) { checkCancelled(); }
+      if (enabled) for (let candidateIndex=0;candidateIndex<img.candidates.length;candidateIndex++) {
+        const cand=img.candidates[candidateIndex];
+        const candidateInfo=candidateDiagnostic(cand);
+        let fetched=null, bytes=null, type=null;
+        diag('image.download.candidate.start',{index:i+1,candidate_index:candidateIndex+1,candidate_count:img.candidates.length,...candidateInfo});
+        try {
+          const url=cand.startsWith('asset:') ? await resolveAsset(cand.slice(6),convId,accountId) : cand;
+          fetched=await fetchBytes(url, accountId); bytes=fetched.bytes;
+          const responseType=fetched.type||'';
+          type=/^application\/octet-stream(?:$|;)/i.test(responseType)||!responseType?sniffMime(bytes)||responseType:responseType;
+          if (!bytes.length) throw new Error('Empty file');
+          const ext=extensionFor(type,url);
+          const name=`images/img-${String(i+1).padStart(3,'0')}.${ext}`;
+          const integrity=validateDownloadedFile(bytes,type,name,url,null,'image');
+          diag('image.download.candidate.complete',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,http_status:fetched.status||null,mime_type:String(type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes.byteLength,signature_valid:integrity.signature_valid});
+          files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1},integrity}); target=name; break;
+        } catch(e) {
+          checkCancelled(); const status=errorHttpStatus(e);
+          diag('image.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,http_status:status,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
+        }
+      }
       if (!target) {
         target=img.candidates.find(c=>CGX.isArchiveSafeUrl(c,true)) || '#image-non-recuperee';
         if(enabled) failed++;
+        if(enabled) diag('image.download.exhausted',{index:i+1,candidate_count:img.candidates.length});
       }
       map.set(img.ph,CGX.stripUrlTracking(target));
       if(onProgress) onProgress(i+1,ctx.images.length);
@@ -384,26 +544,57 @@
   }
 
   async function collectFiles(ctx, convId, enabled, prefix, accountId, onProgress=null) {
-    const map=new Map(), files=[]; let failed=0;
+    const map=new Map(), files=[], contentPaths=new Map(); let failed=0;
+    if(!enabled&&ctx.files.length) diag('file.download.skipped',{count:ctx.files.length,reason:'option_disabled'});
     for (let i=0;i<ctx.files.length;i++) {
       checkCancelled();
       const f=ctx.files[i]; let target=null;
-      if (enabled) for (const cand of f.candidates) try {
-        let type, bytes, url = cand;
-        if (cand.startsWith('sandbox:')) ({type,bytes}=await fetchSandboxBytes(convId,f.messageId,cand.slice(8),accountId));
+      if (enabled) for (let candidateIndex=0;candidateIndex<f.candidates.length;candidateIndex++) {
+        const cand=f.candidates[candidateIndex];
+        const candidateInfo=candidateDiagnostic(cand);
+        let type=null, bytes=null, url=cand, fetched=null;
+        diag('file.download.candidate.start',{index:i+1,candidate_index:candidateIndex+1,candidate_count:f.candidates.length,file_extension:fileExtensionHint(f.name),expected_size_present:f.expectedSize!==undefined&&f.expectedSize!==null,file_context_present:!!f.messageId,...candidateInfo});
+        try {
+        let download=null;
+        if (cand.startsWith('sandbox:')) {
+          fetched=await fetchSandboxBytes(convId,f.messageId,cand.slice(8),accountId);
+          ({type,bytes,download}=fetched);
+        }
         else {
           url=cand.startsWith('asset:') ? await resolveAsset(cand.slice(6),convId,accountId) : cand;
-          ({type,bytes}=await fetchBytes(url, accountId));
+          fetched=await fetchBytes(url, accountId);
+          ({type,bytes}=fetched);
         }
         if(!bytes.length) throw new Error('Empty file');
+        const hintedMime=String(f.mime||'').split(';')[0].trim().toLowerCase();
+        const sniffedMime=sniffMime(bytes);
+        const responseMime=String(type||'').split(';')[0].trim().toLowerCase();
+        const sniffedOffice=sniffedMime.startsWith('application/vnd.openxmlformats-officedocument.');
+        if (sniffedMime&&(!responseMime||responseMime==='application/octet-stream'||(sniffedOffice&&responseMime==='application/zip'))) type=sniffedMime;
+        else if ((!responseMime||responseMime==='application/octet-stream')&&hintedMime) type=hintedMime;
         let name=cleanFilename(f.name,`file-${i+1}`);
-        if (!/\.[A-Za-z0-9]{1,8}$/.test(name)) name += '.' + extensionFor(type,url,name);
+        const namedExtension=(name.match(/\.([A-Za-z0-9]{1,8})$/)||[])[1]?.toLowerCase()||'';
+        const detectedExtension=extensionFor(type,url,name);
+        if (!namedExtension) name += '.' + detectedExtension;
+        else if (namedExtension==='bin' && detectedExtension!=='bin') name=name.replace(/\.bin$/i,`.${detectedExtension}`);
         name=`files/${String(i+1).padStart(3,'0')}-${name}`;
-        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name)}); target=name; break;
-      } catch(e) { checkCancelled(); }
+        const integrity=validateDownloadedFile(bytes,type,name,url,f.expectedSize);
+        diag('file.download.candidate.fetched',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,http_status:fetched&&fetched.status||null,mime_type:String(type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes.byteLength,signature_valid:integrity.signature_valid,size_match:integrity.size_match});
+        const contentHash=await sha256Hex(bytes);
+        const existingPath=contentPaths.get(contentHash);
+        if(existingPath){target=existingPath;diag('file.download.deduplicated',{index:i+1,candidate_index:candidateIndex+1,bytes_received:bytes.byteLength});break;}
+        download=download||{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched&&fetched.status||null,content_type:type||null,content_length:fetched&&fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1};
+        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download,integrity}); contentPaths.set(contentHash,name); target=name; break;
+        } catch(e) {
+          checkCancelled();
+          const status=errorHttpStatus(e);
+          diag('file.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,http_status:status,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
+        }
+      }
       if (!target) {
         target=f.candidates.find(c=>/^https?:/.test(c) && CGX.isArchiveSafeUrl(c)) || f.candidates.find(c=>c.startsWith('sandbox:')) || '#file-not-downloaded';
         if(enabled) failed++;
+        if(enabled) diag('file.download.exhausted',{index:i+1,candidate_count:f.candidates.length,file_extension:fileExtensionHint(f.name),file_context_present:!!f.messageId,sandbox_path_present:!!f.sandboxPath});
       }
       map.set(f.ph,CGX.stripUrlTracking(target));
       if(onProgress) onProgress(i+1,ctx.files.length);
@@ -441,11 +632,14 @@
     for (const url of urls) {
       checkCancelled();
       try {
-        const {type,bytes}=await fetchBytes(url, accountId);
+        const fetched=await fetchBytes(url, accountId), bytes=fetched.bytes;
+        const responseType=fetched.type||'';
+        const type=/^application\/octet-stream(?:$|;)/i.test(responseType)||!responseType?sniffMime(bytes)||responseType:responseType;
         const ext=extensionFor(type,url);
         const name=`images/embedded-${String(++n).padStart(3,'0')}.${ext}`;
-        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name)}); repl.set(url,name);
-      } catch(e) { checkCancelled(); failed++; }
+        const integrity=validateDownloadedFile(bytes,type,name,url,null,'image');
+        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:'embedded-image-url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1},integrity}); repl.set(url,name);
+      } catch(e) { checkCancelled(); failed++; const status=errorHttpStatus(e); diag('image.download.candidate.failed',{index:n+failed,http_status:status,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())}); }
       if(onProgress) onProgress(repl.size+failed,urls.size);
     }
     const replacements = new Map(repl);
@@ -502,12 +696,24 @@
       }
     }
 
+    const candidateStats=items=>{
+      const sourceCounts={}; let candidates=0;
+      for(const item of items) for(const candidate of item.candidates){
+        candidates++;
+        const kind=candidateDiagnostic(candidate).source_kind;
+        sourceCounts[kind]=(sourceCounts[kind]||0)+1;
+      }
+      return {items:items.length,candidates,source_counts:sourceCounts};
+    };
+    diag('attachments.detected',{images:candidateStats(ctx.images),files:candidateStats(ctx.files),render:ctx.diagnostics||null});
+
     report(18,ctx.images.length?`Processing images (0/${ctx.images.length})…`:'No conversation images to download.');
     const imgs=await collectImages(ctx,conv.conversation_id,opts.images||opts.embeddedMd,prefix,accountId,(done,total)=>{
       report(18+Math.round(30*done/Math.max(total,1)),`Processing images (${done}/${total})…`);
     });
     report(50,ctx.files.length?`Processing files (0/${ctx.files.length})…`:'No attachments to download.');
-    const atts=await collectFiles(ctx,conv.conversation_id,opts.files||opts.embeddedMd,prefix,accountId,(done,total)=>{
+    const sandboxConversationId=source.dot?(source.sandboxConversationId||null):conv.conversation_id;
+    const atts=await collectFiles(ctx,sandboxConversationId,opts.files||opts.embeddedMd,prefix,accountId,(done,total)=>{
       report(50+Math.round(20*done/Math.max(total,1)),`Processing files (${done}/${total})…`);
     });
     const allMap=new Map([...imgs.map,...atts.map]);
@@ -549,9 +755,39 @@
     return {conv,base,mainName,files,imageFailures:imgs.failed+localized.failed,fileFailures:atts.failed, turns:currentTurns, branchCount:leaves.length||1};
   }
 
-  function download(filename,blob){
+  async function download(filename,blob){
     checkCancelled();
-    const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    const startedAt=Date.now();
+    const url=URL.createObjectURL(blob),a=document.createElement('a');
+    try{
+      a.href=url;a.download=filename;document.body.appendChild(a);a.click();
+      const deadline=Date.now()+120000;
+      while(Date.now()<deadline){
+        checkCancelled();
+        let result;
+        try{result=await api.runtime.sendMessage({type:'cgx-download-status',filename,startedAt});}
+        catch(error){result={ok:false,unavailable:true,error:error&&error.message||'Download status is unavailable.'};}
+        if(result&&result.unavailable){allDownloadsVerified=false;return{verified:false};}
+        if(!result||!result.ok){
+          allDownloadsVerified=false;
+          const error=new Error(`Browser download failed: ${(result&&result.error)||'the browser did not confirm that the file was saved.'}`);
+          error.downloadFailure=true;
+          throw error;
+        }
+        if(result.complete)return{verified:true};
+        await jobSleep(500);
+      }
+      allDownloadsVerified=false;
+      const error=new Error('The browser did not confirm the download within two minutes.');
+      error.downloadFailure=true;
+      throw error;
+    }catch(error){
+      allDownloadsVerified=false;
+      throw error;
+    }finally{
+      a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+    }
   }
 
   function exportFileStamp(){return new Date().toISOString().replace('T','_').replace(/[:.]/g,'-');}
@@ -703,7 +939,10 @@
     const listing=[]; const total=files.length;
     for (let i=0;i<files.length;i++) {
       const f=files[i];
-      listing.push({path:f.name,size:sizeOf(f),sha256:checksums?await sha256Hex(f.content):null});
+      const entry={path:f.name,size:sizeOf(f),mime_type:f.mime||null,sha256:checksums?await sha256Hex(f.content):null};
+      if(f.download)entry.download=f.download;
+      if(f.integrity)entry.integrity=f.integrity;
+      listing.push(entry);
       if(onProgress) onProgress(i+1,total);
     }
     files.push({name:'manifest.json',content:JSON.stringify({...meta,files:listing},null,2)});
@@ -887,6 +1126,46 @@
     return added;
   }
 
+  async function exportCurrentJson() {
+    const target=currentTarget();
+    if(!target)throw new Error('Open a ChatGPT conversation before downloading JSON.');
+    if(target.type==='dot')throw new Error('Raw conversation JSON is unavailable in a Dot view. Open a regular conversation to download its message tree.');
+    const controller=jobAbortController;
+    if(!controller)throw new Error('The JSON export job could not be started.');
+    let timedOut=false,stage='the ChatGPT session';
+    const timeout=setTimeout(()=>{timedOut=true;controller.abort();},90000);
+    try {
+      progressPercent(5,'Checking your ChatGPT session…');
+      const session=await getSession(false,controller.signal);
+      const accountId=(session.account&&session.account.id)||cookieAccountId()||null;
+      const path=target.type==='share'
+        ? `/backend-api/share/${encodeURIComponent(target.id)}`
+        : `/backend-api/conversation/${encodeURIComponent(target.id)}`;
+      stage='the conversation data';
+      progressPercent(15,'Waiting for the raw conversation data…');
+      const response=await authFetch(path,0,accountId,true,{signal:controller.signal});
+      progressPercent(55,'Reading the conversation response…');
+      const data=await response.json();
+      if(controller.signal.aborted)throw controller.signal.reason||new DOMException('The operation was aborted.','AbortError');
+      const conversation=data&&data.conversation||data;
+      if(!conversation||!conversation.mapping||typeof conversation.mapping!=='object'||Array.isArray(conversation.mapping)) {
+        throw new Error('ChatGPT did not return a conversation message tree.');
+      }
+      progressPercent(85,'Saving the raw conversation JSON…');
+      const filename=`${CGX.safeName(conversation)}_${String(target.id).slice(0,12)}.json`;
+      await download(filename,new Blob([JSON.stringify(conversation)],{type:'application/json;charset=utf-8'}));
+      progressPercent(100,allDownloadsVerified?'Conversation JSON download confirmed by the browser.':'Conversation JSON prepared; check your browser downloads.');
+      diag('export.raw-json.complete',{message_nodes:Object.keys(conversation.mapping).length,shared:target.type==='share'});
+      return{count:1,failed:0,parts:1,jsonOnly:true,downloadVerified:allDownloadsVerified};
+    } catch(error) {
+      checkCancelled();
+      if(timedOut)throw new Error(`Timed out waiting for ${stage} after 90 seconds.`);
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   async function exportCurrent(opts){
     progressPercent(1,'Starting export…');
     const target=currentTarget(); if(!target){const e=new Error('No conversation or shared page is open.');diag('target.missing',{path:safeDiagnosticPath()});throw e;}
@@ -930,6 +1209,7 @@
       }
     } catch (e) {
       checkCancelled();
+      if(e&&e.downloadFailure)throw e;
       if(target.type==='dot'){
         diag('dot.dom-export.failed',{error:e});
         setCapability('dot_dom_export','unavailable',e.message);
@@ -950,34 +1230,34 @@
       if (!embedded) throw new Error('Self-contained Markdown could not be generated.');
       const suffix = opts.modernEmbeddedMd ? '.modern.joplin.md' : '.embedded.md';
       progressPercent(98,'Preparing download…');
-      download(`${r.base}${suffix}`, new Blob([embedded.content], {type:'text/markdown;charset=utf-8'}));
-      progressPercent(100,'Export ready.');
-      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,embeddedOnly:true,dotDomExport:!!r.dotDomExport};
+      await download(`${r.base}${suffix}`, new Blob([embedded.content], {type:'text/markdown;charset=utf-8'}));
+      progressPercent(100,allDownloadsVerified?'Browser confirmed the export download.':'Export file prepared; check your browser downloads.');
+      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,embeddedOnly:true,dotDomExport:!!r.dotDomExport,downloadVerified:allDownloadsVerified};
     }
     const markdownOnly = opts.md && !opts.html && !opts.embeddedMd && !opts.images && !opts.files && !opts.json && !opts.branches && !opts.incremental;
     if (markdownOnly) {
       const markdown = r.files.find(f => f.name === `${r.base}.md`);
       if (!markdown) throw new Error('Markdown could not be generated.');
       progressPercent(98,'Preparing download…');
-      download(`${r.base}.md`, new Blob([markdown.content], {type:'text/markdown;charset=utf-8'}));
-      progressPercent(100,'Export ready.');
-      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,markdownOnly:true,dotDomExport:!!r.dotDomExport};
+      await download(`${r.base}.md`, new Blob([markdown.content], {type:'text/markdown;charset=utf-8'}));
+      progressPercent(100,allDownloadsVerified?'Browser confirmed the export download.':'Export file prepared; check your browser downloads.');
+      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,markdownOnly:true,dotDomExport:!!r.dotDomExport,downloadVerified:allDownloadsVerified};
     }
     if (opts.modernEmbeddedMd) {
       progressPercent(97,'Building JEX archive…');
       checkCancelled();
-      download(`${r.base}.jex`, buildJex(r.conv, r.files));
-      progressPercent(100,'Export ready.');
-      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,joplin:true,dotDomExport:!!r.dotDomExport};
+      await download(`${r.base}.jex`, buildJex(r.conv, r.files));
+      progressPercent(100,allDownloadsVerified?'Browser confirmed the export download.':'Export file prepared; check your browser downloads.');
+      return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,joplin:true,dotDomExport:!!r.dotDomExport,downloadVerified:allDownloadsVerified};
     }
     progressPercent(96,'Building manifest…');
     r.files.push({name:'_capabilities.json',content:JSON.stringify(capabilitySnapshot(),null,2)});
     await addManifest(r.files,{schema_version:4,exported_at:new Date().toISOString(),conversation_count:1,embedded_markdown:!!opts.embeddedMd,capabilities:capabilitySnapshot()},opts.checksums,(done,total)=>progressPercent(96+2*done/Math.max(total,1),`Building manifest (${done}/${total})…`));
     progressPercent(99,'Building ZIP archive…');
     checkCancelled();
-    download(`${r.base}.zip`,CGX_buildZip(r.files));
-    progressPercent(100,'Export ready.');
-    return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,dotDomExport:!!r.dotDomExport};
+    await download(`${r.base}.zip`,CGX_buildZip(r.files));
+    progressPercent(100,allDownloadsVerified?'Browser confirmed the export download.':'Export file prepared; check your browser downloads.');
+    return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,dotDomExport:!!r.dotDomExport,downloadVerified:allDownloadsVerified};
   }
 
   async function pagedOffset(pathBuilder, accountId,onPage=()=>{},maxItems=Infinity){
@@ -1046,7 +1326,9 @@
 
   async function listProjectConversations(project,accountId,onCount=()=>{}){
     const projectId=typeof project==='string'?project:(project.id||project.gizmo_id||project.project_id);
-    const preview=(project && project._cgxSidebarItem && (project._cgxSidebarItem.conversations||project._cgxSidebarItem.items)) || project.conversations || [];
+    const sidebarItem=project&&typeof project==='object'?project._cgxSidebarItem:null;
+    const rawPreview=(sidebarItem&&(sidebarItem.conversations||sidebarItem.items||sidebarItem.preview))||(project&&typeof project==='object'&&project.conversations)||[];
+    const preview=Array.isArray(rawPreview)?rawPreview:Array.isArray(rawPreview?.items)?rawPreview.items:Array.isArray(rawPreview?.conversations)?rawPreview.conversations:(rawPreview&&typeof rawPreview==='object'&&(rawPreview.id||rawPreview.conversation_id)?[rawPreview]:[]);
     const out=[...preview]; let cursor='0'; let fetched=false;if(out.length)onCount(out.length,out);
     while(cursor!=null){
       checkCancelled();
@@ -1287,13 +1569,13 @@
     checkCancelled();if(!exported) throw new Error(errors.length?'No conversations could be exported as JEX.':'No conversations found.');
     entries.unshift(jexNotebookEntry(notebookId,'ChatGPT conversations',exported));
     progressPercent(98,`Building one JEX notebook with ${exported} conversation notes…`,items.length,items.length);
-    checkCancelled();download(`chatgpt-joplin-export_${stamp}.jex`,CGX_buildTar(entries));
+    checkCancelled();await download(`chatgpt-joplin-export_${stamp}.jex`,CGX_buildTar(entries));
     if(errors.length){
-      download(`chatgpt-joplin-export_${stamp}_errors.txt`,new Blob([errors.join('\n')+'\n'],{type:'text/plain;charset=utf-8'}));
-      download(`chatgpt-joplin-export_${stamp}_errors.log`,new Blob([diagnosticLog({result:{conversation_failures:failureDetails}})],{type:'application/json;charset=utf-8'}));
+      await download(`chatgpt-joplin-export_${stamp}_errors.txt`,new Blob([errors.join('\n')+'\n'],{type:'text/plain;charset=utf-8'}));
+      await download(`chatgpt-joplin-export_${stamp}_errors.log`,new Blob([diagnosticLog({result:{conversation_failures:failureDetails}})],{type:'application/json;charset=utf-8'}));
     }
     progressPercent(100,`${items.length}/${items.length} conversations · ${exported} exported · ${failed} failed · one JEX notebook ready`,items.length,items.length);
-    return{count:exported,failed,failedIds,parts:1,joplinHistory:true,failureDetails,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[]};
+    return{count:exported,failed,failedIds,parts:1,joplinHistory:true,failureDetails,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[],downloadVerified:allDownloadsVerified};
   }
 
   async function storageGet(key){try{const r=await api.storage.local.get(key);return r[key];}catch(_){return null;}}
@@ -1309,7 +1591,7 @@
     await addManifest(files,{schema_version:4,exported_at:new Date().toISOString(),embedded_markdown:!!opts.embeddedMd,conversation_count:index.length,failures:(meta.errors||[]).length,image_failures:meta.imageFailures||0,file_failures:meta.fileFailures||0,workspace_ids:meta.accounts||[],part:partNo,incremental_since:meta.since||null,capabilities:capabilitySnapshot()},opts.checksums);
     const stamp=exportFileStamp();const suffix=partNo>1?`_part-${String(partNo).padStart(3,'0')}`:'';
     checkCancelled();
-    checkCancelled();download(`chatgpt-export_${stamp}${suffix}.zip`,CGX_buildZip(files));
+    checkCancelled();await download(`chatgpt-export_${stamp}${suffix}.zip`,CGX_buildZip(files));
   }
 
   async function exportAll(opts, preparedList=null){
@@ -1367,7 +1649,7 @@
     progressPercent(100,'Saving export state…',items.length,items.length);
     await storageSet({'cgx-export-index':nextIndex,'cgx-last-full-export':Date.now()});
     progressPercent(100,'Export ready.',items.length,items.length);
-    return{count:items.length-totalErrors,failed:totalErrors,failedIds,imageFailures:totalImageFailures,fileFailures:totalFileFailures,parts,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[]};
+    return{count:items.length-totalErrors,failed:totalErrors,failedIds,imageFailures:totalImageFailures,fileFailures:totalFileFailures,parts,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[],downloadVerified:allDownloadsVerified};
   }
   function succeededItems(items,failedIds){
     const failed=new Set((failedIds||[]).map(f=>JSON.stringify([f.accountId||'',f.id||''])));
@@ -1380,6 +1662,65 @@
   function managerSummary(item){
     const accountId=item._cgxAccountId||null;
     return{key:managerItemKey(item),conversationId:managerConversationId(item),title:item.title||'Untitled',updatedAt:timeMs(item.update_time||item.create_time),archived:!!item._cgxArchived,shared:!!item._cgxShared,project:item._cgxProjectTitle||'',pinned:!!item._cgxPinned,accountId,accountLabel:accountId?`Account · ${String(accountId).slice(0,8)}`:'Current account'};
+  }
+  const PICKER_CACHE_PREFIX='cgx-picker-cache-v1-';
+  const PICKER_CACHE_MAX_BYTES=2500000;
+  async function pickerCacheIdentity(){
+    const session=await getSession(true);
+    const accountIds=collectAccountIds(session).map(id=>id||'personal').sort();
+    const user=session&&session.user||{};
+    return await sha256Hex([user.id||user.email||user.email_address||'',...accountIds].join('|'));
+  }
+  function cacheManagerItem(item){
+    return{
+      id:item.id||item.conversation_id||null,
+      conversation_id:item.conversation_id||null,
+      title:String(item.title||'Untitled').slice(0,300),
+      update_time:item.update_time??null,
+      create_time:item.create_time??null,
+      _cgxAccountId:item._cgxAccountId||null,
+      _cgxArchived:!!item._cgxArchived,
+      _cgxShared:!!item._cgxShared,
+      _cgxShareId:item._cgxShareId||item.share_id||null,
+      _cgxProjectId:item._cgxProjectId||null,
+      _cgxProjectTitle:item._cgxProjectTitle||'',
+      _cgxPinned:!!item._cgxPinned
+    };
+  }
+  async function savePickerCache(){
+    if(!managerListCache?.complete||!managerListCache.cacheIdentity)return false;
+    try{
+      const sorted=[...managerListCache.items].sort((a,b)=>timeMs(b.update_time||b.create_time)-timeMs(a.update_time||a.create_time));
+      let count=Math.min(sorted.length,10000),entry;
+      while(count>=0){
+        const items=sorted.slice(0,count).map(cacheManagerItem);
+        entry={version:1,accountFingerprint:managerListCache.cacheIdentity,updatedAt:Date.now(),items,truncated:count<sorted.length};
+        const bytes=new TextEncoder().encode(JSON.stringify(entry)).byteLength;
+        if(bytes<=PICKER_CACHE_MAX_BYTES||count===0)break;
+        count=Math.floor(count*0.75);
+      }
+      await storageSet({[`${PICKER_CACHE_PREFIX}${managerListCache.cacheIdentity}`]:entry});
+      managerListCache.cacheUpdatedAt=entry.updatedAt;
+      managerListCache.cacheTruncated=entry.truncated;
+      return true;
+    }catch(_){
+      return false;
+    }
+  }
+  async function loadPickerCache(){
+    try{
+      const identity=await pickerCacheIdentity();
+      if(managerListCache?.complete&&managerListCache.cacheIdentity===identity){
+        return{found:true,accountFingerprint:identity,items:managerListCache.items.map(managerSummary).sort((a,b)=>b.updatedAt-a.updatedAt),updatedAt:managerListCache.cacheUpdatedAt||Date.now(),truncated:!!managerListCache.cacheTruncated};
+      }
+      const entry=await storageGet(`${PICKER_CACHE_PREFIX}${identity}`);
+      if(!entry||entry.version!==1||entry.accountFingerprint!==identity||!Array.isArray(entry.items)){
+        managerListCache=null;
+        return{found:false,accountFingerprint:identity,items:null,updatedAt:0,truncated:false};
+      }
+      managerListCache={items:entry.items,projectsIndex:[],projectDeletionCandidates:[],accounts:[],complete:true,cacheIdentity:identity,cacheUpdatedAt:Number(entry.updatedAt)||0,cacheTruncated:!!entry.truncated};
+      return{found:true,accountFingerprint:identity,items:managerListCache.items.map(managerSummary).sort((a,b)=>b.updatedAt-a.updatedAt),updatedAt:managerListCache.cacheUpdatedAt,truncated:managerListCache.cacheTruncated};
+    }catch(_){managerListCache=null;return null;}
   }
   function publishPickerItems(rawItems){
     if(!rawItems||!rawItems.length)return;
@@ -1398,11 +1739,14 @@
     for(const listener of progressListeners){try{listener(state);}catch(_){}}
   }
   async function managerList(){
+    const identity=await pickerCacheIdentity();
+    const prior=managerListCache?.cacheIdentity===identity?managerListCache:null;
     managerDeletedDuringScan.clear();
-    managerListCache={items:[],projectsIndex:[],accounts:[],complete:false};
+    managerListCache={items:prior?.items||[],projectsIndex:prior?.projectsIndex||[],accounts:prior?.accounts||[],complete:false,cacheIdentity:identity,cacheUpdatedAt:prior?.cacheUpdatedAt||0,cacheTruncated:!!prior?.cacheTruncated};
     const listed=await listAll({conversationLimit:0},label=>progressPercent(1,label),publishPickerItems);
     listed.items=listed.items.filter(item=>!managerWasDeleted(item));
-    managerListCache={...listed,complete:true};
+    managerListCache={...listed,complete:true,cacheIdentity:identity,cacheUpdatedAt:Date.now(),cacheTruncated:false};
+    await savePickerCache();
     progressPercent(100,`${listed.items.length} conversations ready to manage.`,listed.items.length,listed.items.length);
     const items=listed.items.map(managerSummary).sort((a,b)=>b.updatedAt-a.updatedAt);
     return{items,total:items.length};
@@ -1525,6 +1869,10 @@
         deleteResults.push({key,requestKey:task.requestKey,conversationId:managerConversationId(task.item),title:task.item.title||'Untitled',ok:false,skipped:true,error:exportError?'Not deleted because the export did not complete.':'Not deleted because its export failed.'});
         continue;
       }
+      if(task.action==='export-delete'&&!allDownloadsVerified){
+        deleteResults.push({key,requestKey:task.requestKey,conversationId:managerConversationId(task.item),title:task.item.title||'Untitled',ok:false,skipped:true,error:'Not deleted because the browser did not confirm that the export file was saved.'});
+        continue;
+      }
       try{
         await deleteConversationPermanently(task.item);
         deleteResults.push({key,requestKey:task.requestKey,conversationId:managerConversationId(task.item),title:task.item.title||'Untitled',ok:true});
@@ -1543,6 +1891,7 @@
         if(entry.conversationId!=null)managerDeletedDuringScan.add(`id:${entry.conversationId}`);
       }
       managerListCache={...managerListCache,items:managerListCache.items.filter(item=>!managerWasDeleted(item))};
+      await savePickerCache();
     }
     if(pendingDeletion){
       pendingDeletion={...pendingDeletion,items:pendingDeletion.items.filter(item=>!managerWasDeleted(item))};
@@ -1553,7 +1902,7 @@
 
   function runBusyJob(kind,jobFactory){
     if(busy)return Promise.resolve({ok:false,error:'Another export or conversation action is already running in this tab.'});
-    busy=true;busyKind=kind;jobCancelled=false;activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:`Starting ${kind}…`,done:null,total:null,updatedAt:Date.now()};
+    busy=true;busyKind=kind;jobCancelled=false;allDownloadsVerified=true;activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:`Starting ${kind}…`,done:null,total:null,updatedAt:Date.now()};
     jobAbortController=new AbortController();
     return Promise.resolve().then(jobFactory).then(result=>({ok:true,...result})).catch(error=>{const cancelled=jobCancelled||error.name==='AbortError';if(cancelled)progressPercent(progressState?progressState.percent:0,`${kind} cancelled. You can start a new action.`);return{ok:false,cancelled,error:cancelled?'Export cancelled by user. You can start a new export.':redactDiagnosticText(error.message||error),diagnostics:cancelled?null:diagnosticSnapshot({error})};}).finally(()=>{if(concurrentActionBusy){busy=true;busyKind='selected conversation actions';}else{busy=false;busyKind='';jobAbortController=null;}});
   }
@@ -1583,6 +1932,7 @@
     progress:()=>progressState,
     hasCachedList:()=>!!(managerListCache&&managerListCache.complete),
     cachedItems:()=>managerListCache?managerListCache.items.map(managerSummary).sort((a,b)=>b.updatedAt-a.updatedAt):null,
+    loadCachedList:loadPickerCache,
     // Conversations exported by the last history export, kept so the user
     // can choose to delete them afterwards (never automatically).
     pendingDeletion:()=>pendingDeletion?{format:pendingDeletion.format,count:pendingDeletion.count,failed:pendingDeletion.failed,items:pendingDeletion.items.map(managerSummary).sort((a,b)=>b.updatedAt-a.updatedAt)}:null,
@@ -1630,30 +1980,36 @@
     if(opts.embeddedMd&&!opts.md) opts.md=true;
     resetDiagnostics(msg.type,opts);
     if(!opts.md&&!opts.html){sendResponse({ok:false,error:'Choisis au moins un format.',diagnostics:diagnosticSnapshot({error:{message:'No export format selected.'}})});return false;}
-    busy=true;jobCancelled=false;jobAbortController=new AbortController();activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:'Starting export…',done:null,total:null,updatedAt:Date.now()};lastExportState=null;
-    const job=msg.type==='cgx-export-current'?exportCurrent(opts):exportAll(opts);
+    busy=true;jobCancelled=false;allDownloadsVerified=true;jobAbortController=new AbortController();activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:'Starting export…',done:null,total:null,updatedAt:Date.now()};lastExportState=null;
+    const job=msg.type==='cgx-export-current'?(opts.rawOnly?exportCurrentJson():exportCurrent(opts)):exportAll(opts);
     job.then(async r=>{
-      const hasIssues=!!(r.failed||r.imageFailures||r.fileFailures);
-      diag('export.complete',{count:r.count||0,failed:r.failed||0,imageFailures:r.imageFailures||0,fileFailures:r.fileFailures||0,parts:r.parts||0});
+      const hasIssues=!!(r.failed||r.imageFailures||r.fileFailures||!allDownloadsVerified);
+      diag('export.complete',{count:r.count||0,failed:r.failed||0,imageFailures:r.imageFailures||0,fileFailures:r.fileFailures||0,parts:r.parts||0,download_verified:allDownloadsVerified});
       const exportedItems=r.exportedItems||[];delete r.exportedItems;
       if(msg.type==='cgx-export-all'&&exportedItems.length){
-        pendingDeletion={items:exportedItems,format:opts.format||'both',count:exportedItems.length,failed:r.failed||0};
+        pendingDeletion={items:exportedItems,format:opts.format||'both',count:exportedItems.length,failed:r.failed||0,downloadVerified:allDownloadsVerified};
         r.reviewCount=exportedItems.length;
         if(opts.autoDeleteAfterExport){
-          progressPercent(1,`Export ready. Starting automatic deletion of ${exportedItems.length} successfully exported conversations…`,0,exportedItems.length);
-          try{r.autoDeleteResults=await autoDeleteExported(exportedItems,opts);}catch(error){r.autoDeleteError=redactDiagnosticText(error.message||error);r.autoDeleteResults=exportedItems.map(item=>({key:managerItemKey(item),conversationId:managerConversationId(item),title:item.title||'Untitled',ok:false,skipped:true,error:r.autoDeleteError}));}
-          if(opts.autoDeleteProjectsAfterExport){
-            try{r.autoDeleteProjectResults=await autoDeleteProjectsAfterExport(r.projectDeletionCandidates||[],exportedItems,opts);}catch(error){r.autoDeleteProjectError=redactDiagnosticText(error.message||error);r.autoDeleteProjectResults=[{name:'Projects',ok:false,error:r.autoDeleteProjectError}];}
+          if(!allDownloadsVerified){
+            const reason='Not deleted because the browser did not confirm that the export file was saved. Review the browser downloads and delete manually if the backup is complete.';
+            r.autoDeleteResults=exportedItems.map(item=>({key:managerItemKey(item),conversationId:managerConversationId(item),title:item.title||'Untitled',ok:false,skipped:true,error:reason}));
+            if(opts.autoDeleteProjectsAfterExport)r.autoDeleteProjectResults=(r.projectDeletionCandidates||[]).map(project=>({id:project.id,name:project.name||'Project',ok:false,skipped:true,error:reason}));
+          }else{
+            progressPercent(1,`Browser confirmed the export download. Starting automatic deletion of ${exportedItems.length} successfully exported conversations…`,0,exportedItems.length);
+            try{r.autoDeleteResults=await autoDeleteExported(exportedItems,opts);}catch(error){r.autoDeleteError=redactDiagnosticText(error.message||error);r.autoDeleteResults=exportedItems.map(item=>({key:managerItemKey(item),conversationId:managerConversationId(item),title:item.title||'Untitled',ok:false,skipped:true,error:r.autoDeleteError}));}
+            if(opts.autoDeleteProjectsAfterExport){
+              try{r.autoDeleteProjectResults=await autoDeleteProjectsAfterExport(r.projectDeletionCandidates||[],exportedItems,opts);}catch(error){r.autoDeleteProjectError=redactDiagnosticText(error.message||error);r.autoDeleteProjectResults=[{name:'Projects',ok:false,error:r.autoDeleteProjectError}];}
+            }
           }
           r.reviewCount=pendingDeletion?pendingDeletion.items.length:0;
         }
-        if(typeof globalThis.CGX_historyExportDone==='function')try{globalThis.CGX_historyExportDone({autoDeleteResults:r.autoDeleteResults||null,autoDeleteProjectResults:r.autoDeleteProjectResults||null,remainingCount:r.reviewCount});}catch(_){}
+        if(typeof globalThis.CGX_historyExportDone==='function')try{globalThis.CGX_historyExportDone({autoDeleteResults:r.autoDeleteResults||null,autoDeleteProjectResults:r.autoDeleteProjectResults||null,remainingCount:r.reviewCount,downloadVerified:allDownloadsVerified});}catch(_){}
       }
       delete r.projectDeletionCandidates;
       const autoDeleteResults=r.autoDeleteResults||[];
       const autoDeleteProjectResults=r.autoDeleteProjectResults||[];
-      lastExportState={finishedAt:Date.now(),ok:true,count:r.count||0,failed:r.failed||0,parts:r.parts||0,joplinHistory:!!r.joplinHistory,joplin:!!r.joplin,reviewCount:r.reviewCount||0,autoDeleteRequested:!!opts.autoDeleteAfterExport,autoDeleted:autoDeleteResults.filter(x=>x.ok).length,autoDeleteFailed:autoDeleteResults.filter(x=>!x.ok).length,autoDeleteProjectsRequested:!!opts.autoDeleteProjectsAfterExport&&Array.isArray(r.autoDeleteProjectResults),autoDeletedProjects:autoDeleteProjectResults.filter(x=>x.ok).length,autoDeleteProjectsFailed:autoDeleteProjectResults.filter(x=>!x.ok).length};
-      sendResponse({ok:true,...r,diagnostics:hasIssues?diagnosticSnapshot({result:{failed:r.failed||0,image_failures:r.imageFailures||0,file_failures:r.fileFailures||0,parts:r.parts||0}}):null});
+      lastExportState={finishedAt:Date.now(),ok:true,count:r.count||0,failed:r.failed||0,parts:r.parts||0,joplinHistory:!!r.joplinHistory,joplin:!!r.joplin,downloadVerified:allDownloadsVerified,reviewCount:r.reviewCount||0,autoDeleteRequested:!!opts.autoDeleteAfterExport,autoDeleted:autoDeleteResults.filter(x=>x.ok).length,autoDeleteFailed:autoDeleteResults.filter(x=>!x.ok).length,autoDeleteProjectsRequested:!!opts.autoDeleteProjectsAfterExport&&Array.isArray(r.autoDeleteProjectResults),autoDeletedProjects:autoDeleteProjectResults.filter(x=>x.ok).length,autoDeleteProjectsFailed:autoDeleteProjectResults.filter(x=>!x.ok).length};
+      sendResponse({ok:true,...r,diagnostics:hasIssues?diagnosticSnapshot({result:{failed:r.failed||0,image_failures:r.imageFailures||0,file_failures:r.fileFailures||0,parts:r.parts||0,download_verified:allDownloadsVerified}}):null});
     }).catch(e=>{
       diag('export.failure',{error:e});
       const cancelled=e.name==='AbortError';

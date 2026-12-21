@@ -9,7 +9,9 @@ It works with Chrome, Chromium, Edge, Firefox, and Safari on macOS without an in
 ## Features
 
 - Export the current conversation or the accessible conversation history.
+- Download the current conversation's raw message tree as JSON, including available branches, without rendering or bundling media.
 - Browse large conversation histories with adjustable pagination while scanning continues; selections persist across pages.
+- Reopen the conversation picker from a local, account-specific metadata cache while stale lists refresh in the background; refresh manually at any time.
 - Export messages currently rendered in a ChatGPT Dot view, with a clear notice that unloaded or hidden messages may be missing.
 - Live export progress with a percentage and stage label after an export is started.
 - Downloadable privacy-conscious diagnostic log when an export fails or completes with partial errors; the latest log is kept locally so it can still be downloaded after reopening the popup.
@@ -78,7 +80,7 @@ The script packages the extension into an Xcode project with Apple's `safari-web
 2. Open the extension from the browser toolbar.
 3. Pick a format (**Markdown**, **HTML**, **Both** or **Joplin**).
 4. Choose what to export:
-   - **This conversation**: the chat open in the tab.
+   - **This conversation**: the chat open in the tab. **Download raw JSON** saves its API message tree directly, including available branches; this is unavailable in Dot views.
    - **Choose conversations…**: opens a large window over ChatGPT where you search, filter by date or location, tick conversations (Shift-click selects a range) and export them. After an export, you can choose to delete the exported conversations from ChatGPT, with a separate confirmation. You can send a running job to the background and keep using ChatGPT.
    - **Entire history**: everything, or only the N most recent conversations. Before it starts, choose whether to automatically delete conversations that export successfully. If enabled, deletion starts after the export files are created and their downloads are started; there is no extra confirmation at the end. The prompt warns that the browser cannot verify that you kept the files. If disabled, you can review the exported conversations and delete them later yourself.
 5. Extra settings are under **Options**; each **i** bubble explains its option.
@@ -111,7 +113,7 @@ Select **JEX** when importing into Joplin. **Export this conversation** creates 
 
 For a single-conversation JEX, Joplin places the note in its default notebook, usually named `Imported`. A full-history JEX includes its own notebook, so all exported conversation notes are grouped together on import.
 
-Access to all websites is optional. It is requested only when the extension needs to retrieve images or files hosted outside ChatGPT. Without this permission, the main export still works and preserves remote links when necessary.
+Access to all websites is optional. It is requested only when the extension needs to retrieve images or files hosted outside ChatGPT. The background fetcher checks this grant again for each request, accepts requests only from a top-level ChatGPT tab, rejects malformed or credential-bearing URLs, omits cookies and referrers, and validates the final URL after following redirects. Without this permission, the main export still works and preserves remote links when necessary.
 
 ## Export structure
 
@@ -144,7 +146,7 @@ ChatGPT’s internal endpoints are not public APIs and may vary by account, work
 
 For the current conversation, if the internal JSON endpoint is unavailable, the extension rebuilds an export from the messages visible on the page. This fallback is less complete but still recovers the displayed content.
 
-Files generated with `sandbox:` use multiple download endpoints. Standard, archived, Projects, and shared conversations are supported when the account exposes the corresponding endpoints.
+Files generated with `sandbox:` use multiple download endpoints. Standard, archived, Projects, and shared conversations are supported when the account exposes the corresponding endpoints. The ZIP manifest records the endpoint and HTTP result, MIME type, received byte count, binary-signature check, and SHA-256 when checksums are enabled. A size comparison is recorded only when the conversation metadata supplies a file size; a size mentioned in prose is not treated as a reference. Successful sandbox downloads include a summary of endpoint attempts in the manifest; failed file downloads are summarized in the diagnostic log without including conversation IDs, message IDs, or sandbox paths.
 
 ## Development
 
@@ -174,6 +176,7 @@ The `dist/` directory is recreated on every run.
 ## Privacy and limitations
 
 - Exports are generated locally in the browser.
+- The conversation picker stores a bounded metadata-only cache locally in browser storage, separately keyed by a fingerprint of the signed-in user and account/workspace IDs. Conversation contents and attachments are not cached.
 - The extension does not send data to a third-party service.
 - Requests to ChatGPT use the session already open in the browser.
 - External image requests are made only when the corresponding optional permission is granted.
@@ -185,7 +188,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.64**
+Current version: **0.6.65**
+
+Version **0.6.65** adds a metadata-only conversation-list cache with background refresh and raw JSON export for the current conversation. Attachment retrieval now records sandbox endpoint results and checks file signatures and known sizes; failure diagnostics avoid conversation IDs and sandbox paths. External media requests validate their sender, URL, and optional permission, and supported browsers confirm completed downloads.
 
 Version **0.6.64** adds adjustable pagination to the conversation picker and support for exporting messages displayed in a Dot view. Dot exports may omit hidden, virtualized, or unloaded turns. Deletion is blocked until scanning completes and is not offered when exported media is missing.
 

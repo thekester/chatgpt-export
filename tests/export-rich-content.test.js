@@ -148,3 +148,33 @@ test("inline SVG diagrams keep their text elements", () => {
   assert.match(markdown, /\[Diagram available in the HTML export\.\]/);
   assert.doesNotMatch(html, /<text>Rich card text/);
 });
+
+test("attachment extraction diagnostics count candidates and items missing download references", () => {
+  const message = {
+    id: "message-id",
+    author: { role: "user" },
+    content: {
+      content_type: "multimodal_text",
+      parts: [
+        { content_type: "image_asset_pointer", asset_pointer: "file-service://image-id" },
+        { content_type: "file_asset_pointer", asset_pointer: "file-service://document-id", name: "report.pdf" },
+        { content_type: "file_asset_pointer", name: "missing-reference.pdf" },
+      ],
+    },
+    metadata: { attachments: [{ name: "metadata-only.pdf" }, { file_id: "metadata-file-id", name: "metadata-file.pdf" }] },
+  };
+  const conversation = { current_node: message.id, mapping: { [message.id]: { message } } };
+  const context = CGX.createContext();
+  CGX.buildTurns(conversation, context);
+
+  assert.deepEqual(context.diagnostics, {
+    image_parts_seen: 1,
+    image_parts_without_asset_id: 0,
+    file_parts_seen: 2,
+    file_parts_without_candidates: 1,
+    metadata_attachments_seen: 2,
+    metadata_attachments_without_candidates: 1,
+  });
+  assert.equal(context.images.length, 1);
+  assert.equal(context.files.length, 2);
+});

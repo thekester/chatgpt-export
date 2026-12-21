@@ -110,6 +110,7 @@
       body.wide #actions { display: grid; grid-template-columns: 1fr 1fr 1.3fr; gap: 8px; align-items: stretch; }
       body.wide #actions .action { align-content: start; }
       body.wide #actions .action, body.wide #actions .history { margin: 0; }
+      body.wide #actions .conversation-actions { margin: 0; }
       body.wide #actions .history { display: flex; flex-direction: column; }
       body.wide #actions .history .action { flex: 1; }
     }
@@ -223,7 +224,10 @@
   <section class="step">
     <h2>3 · What to export</h2>
     <div id="actions">
+    <div class="conversation-actions">
     <button id="current" class="action primary" type="button"><strong>This conversation</strong><span>The chat open in this tab</span></button>
+    <button id="current-json" class="action" type="button"><strong>Download raw JSON</strong><span>The current conversation data, including available branches</span></button>
+    </div>
     <button id="pick" class="action" type="button"><strong>Choose conversations…</strong><span>Search, filter and tick them in a large window. You can delete from there too.</span></button>
     <div class="history">
       <button id="all" class="action" type="button"><strong id="all-title">Entire history</strong><span>Includes archived, project and shared chats</span></button>

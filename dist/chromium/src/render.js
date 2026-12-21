@@ -543,6 +543,17 @@
       });
   }
 
+  function preprocessCheckboxComponents(text) {
+    return String(text || "").replace(/<checkbox\b([^>]*)>([\s\S]*?)<\/checkbox\s*>/gi, (_match, attrs, body) => {
+      const literal=attrs.match(/\bchecked\s*=\s*(?:\{\s*(true|false)\s*\}|["'](true|false)["']|\b(true|false)\b)/i);
+      const hasChecked=/\bchecked\b/i.test(attrs);
+      const state=literal?String(literal[1]||literal[2]||literal[3]).toLowerCase()==='true':hasChecked&&/\bchecked\s*=/i.test(attrs)?null:hasChecked;
+      const label=String(body||"").replace(/<\/?[A-Za-z][^>]*>/g,"").trim();
+      if (!label) return "";
+      return state===null?`- [ ] ${label} (state unavailable in export)`:`- [${state?'x':' '}] ${label}`;
+    });
+  }
+
   function dedentRichComponentMarkup(text) {
     const lines = String(text || "").split("\n");
     const componentTag = /<\/?(box|row|text|title|divider|caption|list|list-item)\b[^>]*>/gi;
@@ -563,7 +574,7 @@
     if (extraData && extraData.jexRichHtml) {
       return preprocessJexRichComponents(text, refs, extraData, ctx);
     }
-    let out = dedentRichComponentMarkup(preprocessSourceComponents(text, refs, extraData));
+    let out = dedentRichComponentMarkup(preprocessCheckboxComponents(preprocessSourceComponents(text, refs, extraData)));
     // ChatGPT sometimes serializes Markdown table row breaks as HTML <br>
     // tags. Markdown parsers require actual newlines between table rows.
     out = out.replace(/<br\s*\/?>[ \t]*(?=\|)/gi, "\n");
@@ -633,7 +644,7 @@
   // HTML. Joplin renders HTML inside Markdown notes, and JEX resource paths
   // are rewritten later by content.js just like Markdown image paths.
   function preprocessJexRichComponents(text, refs = [], extraData = null, ctx = null) {
-    let source = dedentRichComponentMarkup(preprocessSourceComponents(text, refs, extraData));
+    let source = dedentRichComponentMarkup(preprocessCheckboxComponents(preprocessSourceComponents(text, refs, extraData)));
     const generatedHtml = new Map();
     const keepHtml = (value) => {
       const token = `CGXJEXHTML${generatedHtml.size}Z`;
@@ -704,7 +715,11 @@
         const lines = paragraph.split("\n"), parts = [];
         let bullets = [];
         const flushBullets = () => {
-          if (bullets.length) parts.push(`<ul style="margin:8px 0;padding-left:1.4em;">${bullets.map((line) => `<li style="margin:4px 0;">${line.replace(/^\s*[-*]\s+/, "")}</li>`).join("")}</ul>`);
+          if (bullets.length) parts.push(`<ul style="margin:8px 0;padding-left:1.4em;">${bullets.map((line) => {
+            const task=line.match(/^\s*[-*]\s+\[([ xX])\]\s+([\s\S]*)$/);
+            if (!task) return `<li style="margin:4px 0;">${line.replace(/^\s*[-*]\s+/, "")}</li>`;
+            return `<li style="margin:4px 0;list-style:none;"><input type="checkbox" disabled${task[1].trim()?' checked':''}> ${renderText(task[2])}</li>`;
+          }).join("")}</ul>`);
           bullets = [];
         };
         let prose = [];
@@ -757,8 +772,11 @@
     const end = ref.end_line || (ref.location && ref.location.end_line);
     const sandboxPath = ref.sandbox_path || f.sandbox_path || null;
     const messageId = ref.message_id || f.message_id || null;
+    const rawSize=ref.file_size??ref.size_bytes??f.file_size??f.size_bytes;
+    const expectedSize=rawSize!==undefined&&rawSize!==null&&rawSize!==''&&Number.isSafeInteger(Number(rawSize))&&Number(rawSize)>=0?Number(rawSize):null;
+    const mime=ref.mime_type||ref.content_type||f.mime_type||f.content_type||null;
     const urls = [ref.url, ref.download_url, ref.signed_url, ref.href, f.url, f.download_url, f.signed_url, f.href].filter((x) => typeof x === "string" && x);
-    return { id, name, page, start, end, sandboxPath, messageId, urls };
+    return { id, name, page, start, end, sandboxPath, messageId, expectedSize, mime, urls };
   }
 
   const chartQuoted = String.raw`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`;
@@ -951,7 +969,7 @@
         if (info.id) candidates.push(`asset:${String(info.id).replace(/^file-service:\/\//, "")}`);
         if (info.sandboxPath) candidates.push(`sandbox:${info.sandboxPath}`);
         candidates.push(...info.urls);
-        const ph = candidates.length ? ctx.file(candidates, info.name, { messageId: info.messageId || messageId, sandboxPath: info.sandboxPath }) : null;
+        const ph = candidates.length ? ctx.file(candidates, info.name, { messageId: info.messageId || messageId, sandboxPath: info.sandboxPath, expectedSize: info.expectedSize, mime: info.mime }) : null;
         const loc = [info.page != null ? `p. ${info.page}` : "", info.start != null ? `l. ${info.start}${info.end != null ? `-${info.end}` : ""}` : ""].filter(Boolean).join(", ");
         const label = `${info.name}${loc ? ` (${loc})` : ""}`;
         mdOut = ph ? ` [${mdLabel(label)}](${ph})` : ` [${mdLabel(label)}]`;
@@ -1046,8 +1064,9 @@
     };
 
     const addAsset = (part) => {
+      ctx.diagnostics.image_parts_seen++;
       const id = String(part.asset_pointer || "").replace(/^[a-z-]+:\/\//, "");
-      if (!id) return;
+      if (!id) { ctx.diagnostics.image_parts_without_asset_id++; return; }
       const prompt = (part.metadata && part.metadata.dalle && part.metadata.dalle.prompt) || "";
       const ph = ctx.image([`asset:${id}`], true);
       mdParts.push(`![${mdLabel(prompt || "image")}](${ph})`);
@@ -1055,16 +1074,20 @@
     };
 
     const addFileAsset = (part, fallback = "file") => {
+      ctx.diagnostics.file_parts_seen++;
       const id = String(part.asset_pointer || part.file_id || part.asset_id || "").replace(/^[a-z-]+:\/\//, "");
       const name = part.name || part.filename || part.file_name || (part.metadata && (part.metadata.name || part.metadata.filename || part.metadata.file_name)) || fallback;
+      const mime = part.mime_type || part.content_type || part.metadata?.mime_type || part.metadata?.content_type || null;
       const sandboxPath = part.sandbox_path || (part.metadata && part.metadata.sandbox_path) || null;
       const messageId = part.message_id || (part.metadata && part.metadata.message_id) || msg.id || null;
+      const rawSize=part.file_size??part.size_bytes??part.metadata?.file_size??part.metadata?.size_bytes;
+      const expectedSize=rawSize!==undefined&&rawSize!==null&&rawSize!==''&&Number.isSafeInteger(Number(rawSize))&&Number(rawSize)>=0?Number(rawSize):null;
       const candidates = [];
       if (id) candidates.push(`asset:${id}`);
       if (sandboxPath) candidates.push(`sandbox:${sandboxPath}`);
       for (const u of [part.url, part.download_url, part.signed_url, part.href]) if (typeof u === "string" && u) candidates.push(u);
-      if (!candidates.length) return;
-      const ph = ctx.file(candidates, name, { messageId, sandboxPath });
+      if (!candidates.length) { ctx.diagnostics.file_parts_without_candidates++; return; }
+      const ph = ctx.file(candidates, name, { messageId, sandboxPath, expectedSize, mime });
       mdParts.push(`[${mdLabel(name)}](${ph})`);
       htmlParts.push(`<p class="attachment"><a href="${ph}">${esc(name)}</a></p>`);
     };
@@ -1120,20 +1143,25 @@
     const files = [...(Array.isArray(meta.attachments) ? meta.attachments : []), ...(Array.isArray(meta.files) ? meta.files : []), ...(Array.isArray(meta.artifacts) ? meta.artifacts : [])];
     for (const f of files) {
       if (!f || typeof f !== "object" || /^image\//.test(f.mime_type || f.content_type || "")) continue;
+      ctx.diagnostics.metadata_attachments_seen++;
       const nested = f.file && typeof f.file === "object" ? f.file : {};
       const name = f.name || f.filename || f.file_name || nested.name || nested.filename || "file";
+      const mime = f.mime_type || f.content_type || nested.mime_type || nested.content_type || null;
       const id = f.id || f.file_id || f.asset_id || nested.id || nested.file_id || String(f.asset_pointer || nested.asset_pointer || "").replace(/^[a-z-]+:\/\//, "");
       const sandboxPath = f.sandbox_path || nested.sandbox_path || null;
       const messageId = f.message_id || nested.message_id || msg.id || null;
+      const rawSize=f.file_size??f.size_bytes??nested.file_size??nested.size_bytes;
+      const expectedSize=rawSize!==undefined&&rawSize!==null&&rawSize!==''&&Number.isSafeInteger(Number(rawSize))&&Number(rawSize)>=0?Number(rawSize):null;
       const candidates = [];
       if (id) candidates.push(`asset:${String(id).replace(/^file-service:\/\//, "")}`);
       if (sandboxPath) candidates.push(`sandbox:${sandboxPath}`);
       for (const u of [f.url, f.download_url, f.signed_url, f.href, nested.url, nested.download_url, nested.signed_url, nested.href]) if (typeof u === "string" && u) candidates.push(u);
       if (candidates.length) {
-        const ph = ctx.file(candidates, name, { messageId, sandboxPath });
+        const ph = ctx.file(candidates, name, { messageId, sandboxPath, expectedSize, mime });
         mdParts.push(`*Attachment: [${mdLabel(name)}](${ph})*`);
         htmlParts.push(`<p class="attachment">Attachment: <a href="${ph}">${esc(name)}</a></p>`);
       } else {
+        ctx.diagnostics.metadata_attachments_without_candidates++;
         mdParts.push(`*Attachment: ${mdLabel(name)}*`);
         htmlParts.push(`<p class="attachment">Attachment: ${esc(name)}</p>`);
       }
@@ -1504,10 +1532,18 @@ footer code{overflow-wrap:anywhere}
   function createContext() {
     const images = [];
     const files = [];
+    const diagnostics = {
+      image_parts_seen: 0,
+      image_parts_without_asset_id: 0,
+      file_parts_seen: 0,
+      file_parts_without_candidates: 0,
+      metadata_attachments_seen: 0,
+      metadata_attachments_without_candidates: 0,
+    };
     const byKey = new Map();
     const fileKey = new Map();
     return {
-      images, files,
+      images, files, diagnostics,
       image(candidates, isAsset) {
         const key = candidates[0];
         if (byKey.has(key)) return byKey.get(key).ph;

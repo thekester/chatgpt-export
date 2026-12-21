@@ -30,8 +30,11 @@ def chromium_family(m):
 def safari(m):
     # Safari supports Manifest V3 service workers. Keep only the Safari
     # background declaration and advertise the minimum version we target.
+    # Safari does not expose the WebExtensions downloads API, so the content
+    # script falls back to its normal anchor download and reports it as unverified.
     m["background"] = {"service_worker": bg}
     m["browser_specific_settings"] = {"safari": {"strict_min_version": "16.4"}}
+    m["permissions"] = [permission for permission in m.get("permissions", []) if permission != "downloads"]
     return m
 
 def build(name, adapt):

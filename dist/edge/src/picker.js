@@ -10,6 +10,7 @@
   const SORTS = [["recent", "Newest first"], ["oldest", "Oldest first"], ["title-asc", "Title A-Z"], ["title-desc", "Title Z-A"]];
   const PAGE_SIZES = [25, 50, 100, 200];
   const DEFAULT_PAGE_SIZE = 50;
+  const CACHE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
   const DAY = 86400000;
 
   const ICONS = {
@@ -231,12 +232,13 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
   let items = [], filtered = [];
   let page = 0, pageSize = DEFAULT_PAGE_SIZE;
   let listComplete = false;
+  let hasSnapshot = false, snapshotAccountFingerprint = null, cacheUpdatedAt = 0, cacheTruncated = false;
   let actionBusy = false;
   const selected = new Set();
   const deletedConversationKeys = new Set();
   const deletedConversationIds = new Set();
   let formats = {}, format = "both";
-  let phase = "idle"; // idle | loading | running
+  let phase = "idle"; // idle | loading | refreshing | running
   let view = "all";
   let anchorKey = null, shiftHeld = false;
   let open = false, lastFocus = null, savedOverflow = "";
@@ -387,33 +389,72 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
   async function load(force = false) {
     const core = globalThis.CGX_core;
     if (phase !== "idle") return;
-    if (!force && items.length && listComplete) { applyFilters(); return; }
-    if (!force && core.hasCachedList()) { items = core.cachedItems() || []; listComplete = true; applyFilters(); return; }
+    let cached = null;
+    if (typeof core.loadCachedList === "function") {
+      try { cached = await core.loadCachedList(); } catch (_) {}
+    }
+    if (cached?.accountFingerprint && snapshotAccountFingerprint && cached.accountFingerprint !== snapshotAccountFingerprint) {
+      items = []; filtered = []; selected.clear(); page = 0; hasSnapshot = false; listComplete = false;
+    }
+    if (cached?.found === false) {
+      items = []; filtered = []; selected.clear(); page = 0; hasSnapshot = false; listComplete = false;
+    }
+    if (!cached && snapshotAccountFingerprint) {
+      items = []; filtered = []; selected.clear(); page = 0; hasSnapshot = false; listComplete = false;
+    }
+    if (cached?.accountFingerprint) snapshotAccountFingerprint = cached.accountFingerprint;
+    if (cached?.found && Array.isArray(cached.items)) {
+      items = cached.items.filter((item) => !isDeletedItem(item));
+      hasSnapshot = true;
+      cacheUpdatedAt = Number(cached.updatedAt) || 0;
+      cacheTruncated = !!cached.truncated;
+      const cacheIsFresh = cacheUpdatedAt > 0 && Date.now() - cacheUpdatedAt < CACHE_REFRESH_INTERVAL_MS && !cacheTruncated;
+      listComplete = cacheIsFresh;
+      applyFilters(true);
+      if (!force && cacheIsFresh) return;
+    }
+    if (!force && !cached && hasSnapshot && listComplete) return;
     if (core.isBusy()) {
-      showBanner("Another export is running in this tab. Wait for it to finish, then try again.", "error", "Try again", () => load(force));
-      renderEmpty("Busy", "An export started from the extension popup is still running.");
+      if (hasSnapshot) showBanner("Showing the saved conversation list. Another job is running, so the list could not be refreshed yet.", "error", "Refresh list", () => load(true));
+      else {
+        showBanner("Another export is running in this tab. Wait for it to finish, then try again.", "error", "Try again", () => load(force));
+        renderEmpty("Busy", "An export started from the extension popup is still running.");
+      }
       return;
     }
-    if (force) { items = []; filtered = []; page = 0; selected.clear(); reviewMode = false; }
+    if (force) reviewMode = false;
+    hasSnapshot = hasSnapshot || items.length > 0;
     listComplete = false;
-    setPhase("loading");
-    el.banner.hidden = true;
-    renderEmpty("loading", "Scanning your ChatGPT history…", "Large histories can take a minute. Archived, project and shared conversations are included.");
+    const showCached = hasSnapshot;
+    setPhase(showCached ? "refreshing" : "loading");
+    if (showCached) {
+      const age = cacheUpdatedAt ? ` Last saved ${relativeDate(cacheUpdatedAt)}.` : "";
+      const capped = cacheTruncated ? " The saved list is limited; the refresh will load the full list." : "";
+      showBanner(`Showing saved conversations while checking ChatGPT for changes.${age}${capped}`, "ok");
+    } else {
+      el.banner.hidden = true;
+      renderEmpty("loading", "Scanning your ChatGPT history…", "Large histories can take a minute. Archived, project and shared conversations are included.");
+    }
     const result = await core.listConversations();
     if (!result.ok) {
       setPhase("idle");
       const cancelled = result.cancelled;
-      showBanner(cancelled ? "Scan cancelled. Partial results remain visible; refresh to complete the list." : `Could not load your conversations: ${result.error || "unknown error"}`, cancelled ? "" : "error", "Try again", () => load(true));
-      if (items.length) applyFilters(true);
+      const prefix = hasSnapshot ? "Refresh failed; the saved list remains available. " : "";
+      showBanner(`${prefix}${cancelled ? "Scan cancelled." : `Could not load your conversations: ${result.error || "unknown error"}`}`, cancelled ? "" : "error", "Try again", () => load(true));
+      if (items.length || hasSnapshot) applyFilters(true);
       else renderEmpty(cancelled ? "Scan cancelled" : "Could not load conversations", cancelled ? "Click Refresh to scan again." : "Reload the ChatGPT tab if this keeps happening.");
       finish(cancelled ? "Scan cancelled." : "Scan failed. Open to see why.");
       return;
     }
     items = (result.items || []).filter((item) => !isDeletedItem(item));
+    hasSnapshot = true;
+    cacheUpdatedAt = Date.now();
+    cacheTruncated = false;
     listComplete = true;
     const known = new Set(items.map((item) => item.key));
     for (const key of [...selected]) if (!known.has(key)) selected.delete(key);
     setPhase("idle");
+    el.banner.hidden = true;
     applyFilters(true);
     finish(`${plural(items.length, "conversation")} ready to pick.`);
   }
@@ -498,7 +539,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     el.pager.hidden = !filtered.length;
     el.previous.disabled = page <= 0;
     el.next.disabled = page >= pageCount - 1;
-    const scanStatus = listComplete ? "in total" : phase === "loading" ? "loaded so far · scan continues" : "loaded so far · scan incomplete";
+    const scanStatus = listComplete ? "in total" : phase === "loading" || phase === "refreshing" ? "loaded so far · scan continues" : "loaded so far · scan incomplete";
     el.pageInfo.textContent = filtered.length ? `Page ${fmtNumber(page + 1)} of ${fmtNumber(pageCount)} · ${fmtNumber(filtered.length)} ${scanStatus}` : "";
   }
 
@@ -607,12 +648,12 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       : `Select all ${fmtNumber(filtered.length)} ${listComplete ? "matching" : "loaded matching"} results`;
     el.selInfo.replaceChildren();
     if (selected.size) {
-      el.selInfo.append(`${fmtNumber(selected.size)} selected${!listComplete ? ` · ${fmtNumber(items.length)} loaded; ${phase === "loading" ? "scan continues" : "scan incomplete"}` : ""} · `);
+      el.selInfo.append(`${fmtNumber(selected.size)} selected${!listComplete ? ` · ${fmtNumber(items.length)} loaded; ${phase === "loading" || phase === "refreshing" ? "scan continues" : "scan incomplete"}` : ""} · `);
       const clear = document.createElement("button");
       clear.type = "button"; clear.className = "link clear"; clear.textContent = "Clear";
       el.selInfo.appendChild(clear);
     } else if (items.length) {
-      el.selInfo.textContent = `${plural(items.length, "conversation")}${!listComplete ? phase === "loading" ? " loaded so far · scanning more…" : " loaded so far · scan incomplete" : " in total · Shift-click to select a range"}`;
+      el.selInfo.textContent = `${plural(items.length, "conversation")}${!listComplete ? phase === "loading" || phase === "refreshing" ? " loaded so far · scanning more…" : " loaded so far · scan incomplete" : " in total · Shift-click to select a range"}`;
     }
     el.views[1].textContent = selected.size ? `Selected (${fmtNumber(selected.size)})` : "Selected";
     updateFooter();
@@ -630,7 +671,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     }
     if (n && !listComplete) {
       const small = document.createElement("small");
-      small.textContent = ` (${fmtNumber(items.length)} loaded; ${phase === "loading" ? "scan continues" : "scan incomplete"})`;
+      small.textContent = ` (${fmtNumber(items.length)} loaded; ${phase === "loading" || phase === "refreshing" ? "scan continues" : "scan incomplete"})`;
       el.count.appendChild(small);
     }
     el.exp.disabled = !n || phase === "running" || actionBusy || (!listComplete && !items.length);
@@ -647,14 +688,14 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     for (const node of [el.toolbar, el.selbar]) node.toggleAttribute("inert", locked);
     el.idle.forEach((node) => { node.hidden = phase === "running"; });
     el.run.hidden = !locked;
-    if (phase === "loading") el.run.hidden = false;
+    if (phase === "loading" || phase === "refreshing") el.run.hidden = false;
     el.refresh.disabled = phase !== "idle";
     el.cancel.disabled = false;
     el.cancel.textContent = "Cancel";
     el.cancel.title = actionBusy && phase === "loading" ? "Cancels both the scan and selected action." : "Cancel the current job.";
     el.format.disabled = actionBusy;
     if (phase === "running") setProgress(0, "Starting…");
-    if (phase === "loading") setProgress(0, "Scanning your ChatGPT history…", true);
+    if (phase === "loading" || phase === "refreshing") setProgress(0, phase === "refreshing" ? "Refreshing the saved conversation list…" : "Scanning your ChatGPT history…", true);
     paintSelection();
   }
 
@@ -685,9 +726,9 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 
   function onProgress(state) {
     if (!state) return;
-    if (phase === "loading" && Array.isArray(state.items) && state.items.length) receiveItems(state.items);
+    if ((phase === "loading" || phase === "refreshing") && Array.isArray(state.items) && state.items.length) receiveItems(state.items);
     if (actionBusy && state.percent !== 1) setProgress(state.percent || 0, state.label || "Working on selected conversations…", false);
-    else if (phase === "loading" && !actionBusy) setProgress(state.percent || 0, state.label || "Scanning…", true);
+    else if ((phase === "loading" || phase === "refreshing") && !actionBusy) setProgress(state.percent || 0, state.label || "Scanning…", true);
     if (phase === "running") setProgress(state.percent || 0, state.label || "Working…", !state.percent);
   }
 
@@ -766,7 +807,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 
   async function runJob(actions) {
     const core = globalThis.CGX_core;
-    const scanContinues = phase === "loading" && core.isListing();
+    const scanContinues = (phase === "loading" || phase === "refreshing") && core.isListing();
     if (!actions.length || phase === "running" || (!listComplete && !items.length) || actionBusy) return null;
     if (core.isBusy() && !scanContinues) { showBanner("Another export is already running in this tab. Wait for it to finish.", "error"); return null; }
     el.banner.hidden = true;
@@ -783,7 +824,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     const result = await core.runActions(actions, exportOptions());
     actionBusy = false;
     el.cancel.title = "Cancel the current job.";
-    if (scanContinues && phase === "loading") {
+    if (scanContinues && (phase === "loading" || phase === "refreshing")) {
       for (const node of [el.toolbar, el.selbar]) node.toggleAttribute("inert", false);
       setProgress(1, `${fmtNumber(items.length)} conversations loaded; scan continues…`, true);
       paintSelection();
@@ -809,8 +850,10 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     if (exp) {
       const failed = new Set((exp.failedIds || []).map((entry) => JSON.stringify([entry.accountId || "", entry.id || ""])));
       exportedKeys = keys.filter((key) => !failed.has(key));
-      const target = exp.joplinHistory || exp.joplin ? "Import the downloaded .jex file into Joplin (File › Import › JEX)." : "Check your browser’s downloads.";
-      lines.push(`${plural(exportedKeys.length, "conversation")} exported as ${FORMAT_LABELS[format]}. ${target}`);
+      const target = exp.downloadVerified
+        ? "The browser confirmed the download. Open the file and verify that it is complete."
+        : (exp.joplinHistory || exp.joplin ? "Check your browser’s downloads, then import the .jex file into Joplin (File › Import › JEX)." : "Check your browser’s downloads; save completion was not confirmed.");
+      lines.push(`Export file prepared for ${plural(exportedKeys.length, "conversation")} as ${FORMAT_LABELS[format]}. ${target}`);
       if (exp.failed) { problem = true; lines.push(`${plural(exp.failed, "conversation")} could not be exported (see the _erreurs.txt file in the archive). They will not be offered for deletion.`); }
       if (exp.imageFailures) lines.push(`${plural(exp.imageFailures, "image")} could not be downloaded and stayed as links.`);
       if (exp.fileFailures) lines.push(`${plural(exp.fileFailures, "file")} could not be downloaded.`);
@@ -832,7 +875,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       else if (!globalThis.CGX_core.isListing()) finish("Backup exported. Open to confirm the deletion.");
       return;
     }
-    if (!globalThis.CGX_core.isListing()) finish(problem ? "Export done, with some problems. Open to see details." : "Export done. Open to see the summary.");
+      if (!globalThis.CGX_core.isListing()) finish(problem ? "Export file prepared with some problems. Open to review it and check your browser’s downloads." : "Export file prepared. Open to check your browser’s downloads.");
   }
 
   async function runDelete(keys) {
@@ -898,7 +941,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     applyFilters();
     const keys = items.map((item) => item.key);
     const label = FORMAT_LABELS[pending.format] || pending.format;
-    const summary = `History export finished: ${plural(keys.length, "conversation")} exported as ${label}.`;
+    const summary = `History export file prepared for ${plural(keys.length, "conversation")} as ${label}. ${pending.downloadVerified ? "The browser confirmed the download; open it and verify that it is complete." : "Check your browser’s downloads; save completion was not confirmed."}`;
     const failed = pending.failed ? ` ${plural(pending.failed, "conversation")} failed and are not listed.` : "";
     const exportInfo = `${summary}${failed}\nOpen the downloaded file and make sure it is complete before deleting. Only successfully exported conversations are listed.`;
     showBanner(`${summary}${failed}\nThe list shows only these conversations. Nothing is deleted unless you choose to. Click Refresh to see your whole history.`,
@@ -906,7 +949,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       () => openConfirm("after-export", keys, exportInfo), true);
   }
 
-  globalThis.CGX_historyExportDone = ({ autoDeleteResults = null, autoDeleteProjectResults = null, remainingCount = 0 } = {}) => {
+  globalThis.CGX_historyExportDone = ({ autoDeleteResults = null, autoDeleteProjectResults = null, remainingCount = 0, downloadVerified = false } = {}) => {
     if (!globalThis.CGX_core) return;
     if (!host || !host.isConnected) build();
     detectTheme();
@@ -916,7 +959,9 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
       const projectDeleted = Array.isArray(autoDeleteProjectResults) ? autoDeleteProjectResults.filter((entry) => entry.ok).length : 0;
       const projectFailed = Array.isArray(autoDeleteProjectResults) ? autoDeleteProjectResults.length - projectDeleted : 0;
       const projectSummary = Array.isArray(autoDeleteProjectResults) ? ` Project deletion succeeded for ${plural(projectDeleted, "project")}.${projectFailed ? ` ${plural(projectFailed, "project")} were kept or could not be deleted.` : ""}` : "";
-      const summary = `History export finished. Automatic deletion succeeded for ${plural(deleted, "conversation")}.${failed ? ` ${plural(failed, "conversation")} remain undeleted.` : ""}${projectSummary}`;
+      const summary = !downloadVerified
+        ? "Browser download was not confirmed. Automatic deletion was skipped; check the browser downloads and delete manually only after verifying the backup."
+        : `History export download confirmed. Automatic deletion succeeded for ${plural(deleted, "conversation")}.${failed ? ` ${plural(failed, "conversation")} remain undeleted.` : ""}${projectSummary}`;
       if (open) showBanner(summary, failed || projectFailed ? "error" : "ok");
       pillAction = remainingCount ? openReview : null;
       el.show.textContent = remainingCount ? "Review remaining" : "Show";
@@ -934,7 +979,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     el.pill.hidden = false;
     el.pillBar.classList.remove("indeterminate");
     el.pillBar.firstChild.style.width = "100%";
-    el.pillLabel.textContent = "History export done. Review it, or delete the exported conversations from ChatGPT.";
+    el.pillLabel.textContent = "History export file prepared. Review it, or delete the exported conversations from ChatGPT.";
     el.pillLabel.title = el.pillLabel.textContent;
     el.pillLabel.style.whiteSpace = "normal";
   };

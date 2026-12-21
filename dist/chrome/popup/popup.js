@@ -1,6 +1,7 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
 const btnCurrent = $("current");
+const btnCurrentJson = $("current-json");
 const btnAll = $("all");
 const btnPick = $("pick");
 const btnReview = $("review-delete");
@@ -243,7 +244,7 @@ function updateFormatUI() {
 
 function saveOptions() {
   try {
-    localStorage.setItem("cgx-options", JSON.stringify(currentOptions()));
+    localStorage.setItem("cgx-options", JSON.stringify({ ...currentOptions(), checksums: optChecksums.checked }));
   } catch (_) {}
   updateFormatUI();
   refreshButtons();
@@ -292,6 +293,7 @@ function refreshButtons() {
   // or while an export launched from this popup is running.
   const unavailable = tabChecked && !tabId;
   btnCurrent.disabled = busy || unavailable;
+  btnCurrentJson.disabled = busy || unavailable;
   btnAll.disabled = busy || unavailable;
   btnPick.disabled = busy || unavailable;
   if (unavailable) {
@@ -480,16 +482,18 @@ function showFinishedExport(job) {
     return;
   }
   const message = job.joplinHistory
-    ? `${job.count} conversations exported as notes in one JEX notebook. Import the single JEX file into Joplin.`
-    : (job.joplin ? "Joplin JEX export ready. Import it with File > Import > JEX." : `${job.count} conversation(s) exported.`);
+    ? `JEX export file generated for ${job.count} conversations. ${job.downloadVerified ? "The browser confirmed the download;" : "Check your browser’s downloads before"} importing it into Joplin.`
+    : (job.joplin ? `Joplin JEX export file generated. ${job.downloadVerified ? "The browser confirmed the download;" : "Check your browser’s downloads before"} importing it.` : `Export file generated for ${job.count || 1} conversation${(job.count || 1) === 1 ? "" : "s"}. ${job.downloadVerified ? "The browser confirmed the download." : "Check your browser’s downloads; save completion was not confirmed."}`);
   const deletionMessage = job.autoDeleteRequested
-    ? ` Automatic deletion succeeded for ${job.autoDeleted || 0} conversation(s).${job.autoDeleteFailed ? ` ${job.autoDeleteFailed} remain undeleted.` : ""} Removed conversations may take up to 10 minutes to disappear from history.`
+    ? (!job.downloadVerified
+      ? " Automatic deletion was skipped because the browser did not confirm the export download. Review the file and delete manually if it is complete."
+      : ` Automatic deletion succeeded for ${job.autoDeleted || 0} conversation(s).${job.autoDeleteFailed ? ` ${job.autoDeleteFailed} remain undeleted.` : ""} Removed conversations may take up to 10 minutes to disappear from history.`)
     : "";
   const projectDeletionMessage = job.autoDeleteProjectsRequested
     ? ` Project deletion succeeded for ${job.autoDeletedProjects || 0} project(s).${job.autoDeleteProjectsFailed ? ` ${job.autoDeleteProjectsFailed} were kept or could not be deleted; see the export result.` : ""}`
     : "";
   setStatus(`${message}${job.failed ? ` ${job.failed} export(s) failed; check the downloaded errors report and diagnostic log.` : ""}${deletionMessage}${projectDeletionMessage}`, !!(job.failed || job.autoDeleteFailed || job.autoDeleteProjectsFailed));
-  updateActivity([{ label: job.autoDeleteRequested ? `Export complete; automatic deletion succeeded for ${job.autoDeleted || 0} conversation(s).` : (job.failed ? `Export completed with ${job.failed} failed conversation(s).` : "Export completed successfully.") }]);
+  updateActivity([{ label: job.autoDeleteRequested && !job.downloadVerified ? "Automatic deletion skipped because the browser did not confirm the export download." : (job.failed ? `Export completed with ${job.failed} failed conversation(s).` : (job.downloadVerified ? "The browser confirmed the export download." : "Export file generated. Check your browser’s downloads.")) }]);
   offerReview(job.reviewCount || 0);
 }
 
@@ -579,15 +583,16 @@ async function run(type, optionOverrides = {}) {
       throw err;
     }
     addDiagnostic("export.response", { count: r.count || 0, failed: r.failed || 0, image_failures: r.imageFailures || 0, file_failures: r.fileFailures || 0, parts: r.parts || 0 });
-    let text = r.joplinHistory
-      ? `${r.count} conversations exported as notes in one JEX notebook. Import the single JEX file into Joplin.`
-      : (r.joplin ? "Joplin JEX export ready. Import it with File > Import > JEX." : (r.count > 1 ? `${r.count} conversations exported.` : "Conversation exported."));
+    const downloadStatus = r.downloadVerified ? "The browser confirmed the download." : "Check your browser’s downloads; save completion was not confirmed.";
+    let text = r.jsonOnly ? `Raw conversation JSON export prepared. ${downloadStatus}` : (r.joplinHistory
+      ? `JEX export file prepared for ${r.count} conversations. ${downloadStatus} Import it into Joplin after checking the file.`
+      : (r.joplin ? `Joplin JEX export file prepared. ${downloadStatus} Import it with File > Import > JEX after checking the file.` : `Export file prepared for ${r.count || 1} conversation${(r.count || 1) === 1 ? "" : "s"}. ${downloadStatus}`));
     if (r.dotDomExport) text += " Dot export uses messages currently rendered in the view and may be incomplete.";
     if (r.failed) text += r.joplinHistory ? ` ${r.failed} failed; see the downloaded errors report and diagnostic log.` : ` ${r.failed} failed; see _erreurs.txt.`;
     updateFailureLog(r.failureDetails);
     if (r.imageFailures) text += ` ${r.imageFailures} image(s) could not be downloaded; kept as remote links.`;
     if (r.fileFailures) text += ` ${r.fileFailures} file(s) could not be downloaded.`;
-    if (currentOptions().embeddedMd && !currentOptions().modernEmbeddedMd) text += " Self-contained MIME/Base64 Markdown included.";
+    if (!r.jsonOnly && currentOptions().embeddedMd && !currentOptions().modernEmbeddedMd) text += " Self-contained MIME/Base64 Markdown included.";
     if (Array.isArray(r.autoDeleteResults)) {
       const deleted = r.autoDeleteResults.filter((entry) => entry.ok).length;
       const failedDeletes = r.autoDeleteResults.length - deleted;
@@ -599,11 +604,11 @@ async function run(type, optionOverrides = {}) {
       text += ` Project deletion succeeded for ${deleted} project(s).${failedDeletes ? ` ${failedDeletes} project(s) were kept or could not be deleted.` : ""}`;
     }
     showProgress(100);
-    const hasIssues = !!(r.failed || r.imageFailures || r.fileFailures || (r.autoDeleteResults && r.autoDeleteResults.some((entry) => !entry.ok)) || (r.autoDeleteProjectResults && r.autoDeleteProjectResults.some((entry) => !entry.ok)));
+    const hasIssues = !!(r.failed || r.imageFailures || r.fileFailures || !r.downloadVerified || (r.autoDeleteResults && r.autoDeleteResults.some((entry) => !entry.ok)) || (r.autoDeleteProjectResults && r.autoDeleteProjectResults.some((entry) => !entry.ok)));
     if (hasIssues) {
       prepareDiagnosticLog({
         remote: r.diagnostics || null,
-        result: { failed: r.failed || 0, image_failures: r.imageFailures || 0, file_failures: r.fileFailures || 0, automatic_deletions_failed: r.autoDeleteResults ? r.autoDeleteResults.filter((entry) => !entry.ok).length : 0, project_deletions_failed: r.autoDeleteProjectResults ? r.autoDeleteProjectResults.filter((entry) => !entry.ok).length : 0, count: r.count || 0, parts: r.parts || 0, conversation_failures: r.failureDetails || [] }
+        result: { failed: r.failed || 0, image_failures: r.imageFailures || 0, file_failures: r.fileFailures || 0, download_verified: !!r.downloadVerified, automatic_deletions_failed: r.autoDeleteResults ? r.autoDeleteResults.filter((entry) => !entry.ok).length : 0, project_deletions_failed: r.autoDeleteProjectResults ? r.autoDeleteProjectResults.filter((entry) => !entry.ok).length : 0, count: r.count || 0, parts: r.parts || 0, conversation_failures: r.failureDetails || [] }
       });
       text += " Diagnostic log available below.";
     }
@@ -645,6 +650,7 @@ api.runtime.onMessage.addListener((msg, sender) => {
 [...formatInputs, ...mediaModeInputs, ...mdHtmlInputs, optImages, optFiles, optJson, optThinking, optBranches, optIncremental, optChecksums, optPartSize, optJexDelay, optHistoryCount, optLimit].forEach((el) => el.addEventListener("change", saveOptions));
 optHistoryCount.addEventListener("input", updateFormatUI);
 btnCurrent.addEventListener("click", () => run("cgx-export-current"));
+btnCurrentJson.addEventListener("click", () => run("cgx-export-current", { rawOnly: true }));
 btnAll.addEventListener("click", () => {
   autoDeleteAfterExport.checked = false;
   autoDeleteProjects.checked = false;
