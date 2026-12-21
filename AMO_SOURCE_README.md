@@ -1,6 +1,6 @@
 # AMO source submission: ChatGPT Markdown Export 0.6.65
 
-This archive contains the human-readable source and the build instructions for the Firefox add-on package `chatgpt-export-firefox-amo-0.6.64.zip`.
+This archive contains the human-readable source and the build instructions for the Firefox add-on package `chatgpt-export-firefox-amo-0.6.65.zip`.
 
 ## Build environment
 
