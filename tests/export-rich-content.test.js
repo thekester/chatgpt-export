@@ -178,3 +178,12 @@ test("attachment extraction diagnostics count candidates and items missing downl
   assert.equal(context.images.length, 1);
   assert.equal(context.files.length, 2);
 });
+
+test("conversation filenames preserve Unicode scripts and safe path boundaries", () => {
+  const slug = title => CGX.safeName({ title }).replace(/^sans-date_/, "");
+  assert.equal(slug("Été / Привет мир!"), "ete-привет-мир");
+  assert.equal(slug("한글 日本語 中文 हिन्दी العَرَبِيَّة"), "한글-日本語-中文-हिन्दी-العَرَبِيَّة");
+  assert.equal(slug("Йога .. / résumé"), "йога-resume");
+  assert.equal(slug("../🗃️"), "sans-titre");
+  assert.equal(slug("a".repeat(59) + "𠮷日"), "a".repeat(59) + "𠮷");
+});

@@ -1,4 +1,4 @@
-// ChatGPT Export v0.6.34 - content script
+// ChatGPT Export - content script
 (() => {
   const api = globalThis.browser ?? globalThis.chrome;
   const pageFetch = globalThis.content && globalThis.content.fetch ? globalThis.content.fetch.bind(globalThis.content) : fetch;
@@ -344,8 +344,17 @@
   }
 
   function cleanFilename(name, fallback='file') {
-    const s=String(name||fallback).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').trim();
-    return (s || fallback).slice(0,180);
+    const s=String(name||fallback).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').trim() || fallback;
+    const suffix=s.match(/\.[a-z0-9]{1,8}$/i)?.[0] || '';
+    return Array.from(s.slice(0,s.length-suffix.length)).slice(0,180-suffix.length).join('')+suffix;
+  }
+
+  function attachmentName(file, fallback) {
+    // A sandbox link's label may be "Download" or end in a version number.
+    // Keep the label in the document but use the actual basename on disk.
+    let base=String(file.sandboxPath||'').split(/[?#]/)[0].split(/[\\/]/).pop();
+    try { base=decodeURIComponent(base); } catch (_) {}
+    return cleanFilename(fileExtensionHint(base) ? base : file.name, fallback);
   }
 
   function extensionFor(type,url,name='') {
@@ -355,24 +364,37 @@
     return m ? m[1].toLowerCase() : 'bin';
   }
 
+  // Read only indexed bytes. In Firefox a page fetch can return a wrapped
+  // buffer whose typed-array methods or iterator are inaccessible here.
+  function ascii(bytes,start,end) {
+    let text='';
+    for(let i=start;i<end && i<bytes.length;i++) text+=String.fromCharCode(bytes[i]);
+    return text;
+  }
+
+  function signatureKind(bytes) {
+    if(bytes[0]===0x89 && ascii(bytes,1,8)==='PNG\r\n\x1a\n')return 'png';
+    if(bytes[0]===0xff && bytes[1]===0xd8 && bytes[2]===0xff)return 'jpeg';
+    if(bytes[0]===0x47 && ['GIF87a','GIF89a'].includes(ascii(bytes,0,6)))return 'gif';
+    if(ascii(bytes,0,4)==='RIFF' && ascii(bytes,8,12)==='WEBP')return 'webp';
+    if(ascii(bytes,0,5)==='%PDF-')return 'pdf';
+    if(bytes.length>=4 && bytes[0]===0x50 && bytes[1]===0x4b && [3,5,7].includes(bytes[2]))return 'zip';
+    return null;
+  }
+
   function sniffMime(bytes) {
-    const starts=(signature,offset=0)=>signature.every((byte,index)=>bytes[offset+index]===byte);
-    const ascii=(start,end)=>String.fromCharCode(...bytes.subarray(start,Math.min(end,bytes.length)));
-    if(bytes.length>=8&&starts([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))return 'image/png';
-    if(bytes.length>=3&&starts([0xff,0xd8,0xff]))return 'image/jpeg';
-    if(bytes.length>=6&&['GIF87a','GIF89a'].includes(ascii(0,6)))return 'image/gif';
-    if(bytes.length>=12&&ascii(0,4)==='RIFF'&&ascii(8,12)==='WEBP')return 'image/webp';
-    if(bytes.length>=12&&ascii(4,8)==='ftyp'&&/^(?:avif|avis)$/.test(ascii(8,12)))return 'image/avif';
-    if(bytes.length>=5&&ascii(0,5)==='%PDF-')return 'application/pdf';
-    if(bytes.length>=4&&starts([0x50,0x4b])&&[0x03,0x05,0x07].includes(bytes[2])){
+    const kind=signatureKind(bytes);
+    if(kind && kind!=='zip')return EXT_MIME[kind];
+    if(bytes.length>=12&&ascii(bytes,4,8)==='ftyp'&&/^(?:avif|avis)$/.test(ascii(bytes,8,12)))return 'image/avif';
+    if(kind==='zip'){
       // Office documents are ZIP containers. Read central-directory filenames
       // to distinguish DOCX/XLSX/PPTX from an ordinary ZIP without unpacking it.
       for(let i=0;i+46<=bytes.length;i++){
-        if(!starts([0x50,0x4b,0x01,0x02],i))continue;
-        const view=new DataView(bytes.buffer,bytes.byteOffset+i,bytes.byteLength-i);
-        const nameLength=view.getUint16(28,true),extraLength=view.getUint16(30,true),commentLength=view.getUint16(32,true);
+        if(bytes[i]!==0x50 || bytes[i+1]!==0x4b || bytes[i+2]!==1 || bytes[i+3]!==2)continue;
+        const u16=offset=>bytes[i+offset] | (bytes[i+offset+1]<<8);
+        const nameLength=u16(28),extraLength=u16(30),commentLength=u16(32);
         if(i+46+nameLength+extraLength+commentLength>bytes.length)continue;
-        const name=new TextDecoder().decode(bytes.subarray(i+46,i+46+nameLength));
+        const name=nameLength<='ppt/presentation.xml'.length ? ascii(bytes,i+46,i+46+nameLength) : '';
         if(name==='word/document.xml')return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
         if(name==='xl/workbook.xml')return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
         if(name==='ppt/presentation.xml')return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
@@ -380,7 +402,7 @@
       }
       return 'application/zip';
     }
-    const prefix=ascii(0,Math.min(512,bytes.length)).replace(/^\uFEFF/,'').trimStart();
+    const prefix=ascii(bytes,0,512).replace(/^\uFEFF/,'').trimStart();
     if(/^(?:<\?xml[^>]*>\s*)?<svg(?:\s|>)/i.test(prefix))return 'image/svg+xml';
     return '';
   }
@@ -389,23 +411,16 @@
     const mime=String(type||'').split(';')[0].trim().toLowerCase();
     let path=''; try { path=new URL(url,location.origin).pathname.toLowerCase(); } catch(_) {}
     const ext=(String(name||'').match(/\.([a-z0-9]{1,8})$/i)||path.match(/\.([a-z0-9]{1,8})$/i)||[])[1]?.toLowerCase()||'';
-    const starts=(signature)=>signature.every((byte,index)=>bytes[index]===byte);
-    const sniffedKind=bytes.length>=8&&starts([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])?'png':bytes.length>=3&&starts([0xff,0xd8,0xff])?'jpeg':bytes.length>=6&&['GIF87a','GIF89a'].includes(String.fromCharCode(...bytes.subarray(0,6)))?'gif':bytes.length>=5&&String.fromCharCode(...bytes.subarray(0,5))==='%PDF-'?'pdf':bytes.length>=4&&starts([0x50,0x4b])&&([0x03,0x05,0x07].includes(bytes[2]))?'zip':null;
-    const kindByExtension={pdf:'pdf',png:'png',jpg:'jpeg',jpeg:'jpeg',zip:'zip',gif:'gif'};
-    const kindByMime={'application/pdf':'pdf','image/png':'png','image/jpeg':'jpeg','application/zip':'zip','application/x-zip-compressed':'zip','image/gif':'gif'};
-    const detectedKind=kindByExtension[ext]||kindByMime[mime]||sniffedKind;
+    const sniffedKind=signatureKind(bytes);
+    const kindByExtension={pdf:'pdf',png:'png',jpg:'jpeg',jpeg:'jpeg',zip:'zip',gif:'gif',webp:'webp'};
+    const kindByMime={'application/pdf':'pdf','image/png':'png','image/jpeg':'jpeg','application/zip':'zip','application/x-zip-compressed':'zip','image/gif':'gif','image/webp':'webp'};
+    const kind=kindByExtension[ext]||kindByMime[mime]||sniffedKind;
     const imageExpected=expectedKind==='image';
-    const kind=detectedKind;
-    let signatureValid=null;
-    if (kind==='pdf') signatureValid=bytes.length>=5&&String.fromCharCode(...bytes.subarray(0,5))==='%PDF-';
-    else if (kind==='png') signatureValid=bytes.length>=8&&starts([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
-    else if (kind==='jpeg') signatureValid=bytes.length>=3&&starts([0xff,0xd8,0xff]);
-    else if (kind==='zip') signatureValid=bytes.length>=4&&starts([0x50,0x4b])&&([0x03,0x05,0x07].includes(bytes[2]));
-    else if (kind==='gif') signatureValid=bytes.length>=6&&['GIF87a','GIF89a'].includes(String.fromCharCode(...bytes.subarray(0,6)));
+    const signatureValid=kind ? sniffedKind===kind : null;
     const isHtml=/^text\/html(?:$|;)/i.test(mime);
     const isJson=/^application\/(?:[a-z0-9.-]+\+)?json$/i.test(mime);
     const htmlOrJsonError=(isHtml&&ext!=='html')||(isJson&&ext!=='json');
-    const nonImageResponse=imageExpected&&!/^image\//i.test(mime)&&!['png','jpeg','gif'].includes(detectedKind);
+    const nonImageResponse=imageExpected&&!/^image\//i.test(mime)&&!['png','jpeg','gif','webp'].includes(kind);
     if (htmlOrJsonError||nonImageResponse) {
       const error=new Error(`Downloaded content type ${mime||'unknown'} does not match the expected ${imageExpected?'image':kind||'file'} content.`);
       error.code='download_content_type_mismatch';
@@ -514,22 +529,24 @@
       if (enabled) for (let candidateIndex=0;candidateIndex<img.candidates.length;candidateIndex++) {
         const cand=img.candidates[candidateIndex];
         const candidateInfo=candidateDiagnostic(cand);
-        let fetched=null, bytes=null, type=null;
+        let fetched=null, bytes=null, type=null, stage='fetch';
         diag('image.download.candidate.start',{index:i+1,candidate_index:candidateIndex+1,candidate_count:img.candidates.length,...candidateInfo});
         try {
           const url=cand.startsWith('asset:') ? await resolveAsset(cand.slice(6),convId,accountId) : cand;
           fetched=await fetchBytes(url, accountId); bytes=fetched.bytes;
+          stage='inspect';
           const responseType=fetched.type||'';
           type=/^application\/octet-stream(?:$|;)/i.test(responseType)||!responseType?sniffMime(bytes)||responseType:responseType;
           if (!bytes.length) throw new Error('Empty file');
           const ext=extensionFor(type,url);
           const name=`images/img-${String(i+1).padStart(3,'0')}.${ext}`;
+          stage='validate';
           const integrity=validateDownloadedFile(bytes,type,name,url,null,'image');
           diag('image.download.candidate.complete',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,http_status:fetched.status||null,mime_type:String(type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes.byteLength,signature_valid:integrity.signature_valid});
           files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1},integrity}); target=name; break;
         } catch(e) {
           checkCancelled(); const status=errorHttpStatus(e);
-          diag('image.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,http_status:status,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
+          diag('image.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,stage,http_status:status||fetched?.status||null,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
         }
       }
       if (!target) {
@@ -552,7 +569,7 @@
       if (enabled) for (let candidateIndex=0;candidateIndex<f.candidates.length;candidateIndex++) {
         const cand=f.candidates[candidateIndex];
         const candidateInfo=candidateDiagnostic(cand);
-        let type=null, bytes=null, url=cand, fetched=null;
+        let type=null, bytes=null, url=cand, fetched=null, stage='fetch';
         diag('file.download.candidate.start',{index:i+1,candidate_index:candidateIndex+1,candidate_count:f.candidates.length,file_extension:fileExtensionHint(f.name),expected_size_present:f.expectedSize!==undefined&&f.expectedSize!==null,file_context_present:!!f.messageId,...candidateInfo});
         try {
         let download=null;
@@ -566,20 +583,24 @@
           ({type,bytes}=fetched);
         }
         if(!bytes.length) throw new Error('Empty file');
+        stage='inspect';
         const hintedMime=String(f.mime||'').split(';')[0].trim().toLowerCase();
         const sniffedMime=sniffMime(bytes);
         const responseMime=String(type||'').split(';')[0].trim().toLowerCase();
         const sniffedOffice=sniffedMime.startsWith('application/vnd.openxmlformats-officedocument.');
         if (sniffedMime&&(!responseMime||responseMime==='application/octet-stream'||(sniffedOffice&&responseMime==='application/zip'))) type=sniffedMime;
         else if ((!responseMime||responseMime==='application/octet-stream')&&hintedMime) type=hintedMime;
-        let name=cleanFilename(f.name,`file-${i+1}`);
-        const namedExtension=(name.match(/\.([A-Za-z0-9]{1,8})$/)||[])[1]?.toLowerCase()||'';
+        let name=attachmentName(f,`file-${i+1}`);
+        const namedExtension=fileExtensionHint(name);
         const detectedExtension=extensionFor(type,url,name);
         if (!namedExtension) name += '.' + detectedExtension;
+        else if (/^\d+$/.test(namedExtension) && MIME_EXT[sniffedMime]) name += '.' + MIME_EXT[sniffedMime];
         else if (namedExtension==='bin' && detectedExtension!=='bin') name=name.replace(/\.bin$/i,`.${detectedExtension}`);
         name=`files/${String(i+1).padStart(3,'0')}-${name}`;
+        stage='validate';
         const integrity=validateDownloadedFile(bytes,type,name,url,f.expectedSize);
         diag('file.download.candidate.fetched',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,http_status:fetched&&fetched.status||null,mime_type:String(type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes.byteLength,signature_valid:integrity.signature_valid,size_match:integrity.size_match});
+        stage='hash';
         const contentHash=await sha256Hex(bytes);
         const existingPath=contentPaths.get(contentHash);
         if(existingPath){target=existingPath;diag('file.download.deduplicated',{index:i+1,candidate_index:candidateIndex+1,bytes_received:bytes.byteLength});break;}
@@ -588,7 +609,7 @@
         } catch(e) {
           checkCancelled();
           const status=errorHttpStatus(e);
-          diag('file.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,http_status:status,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
+          diag('file.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,stage,http_status:status||fetched?.status||null,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
         }
       }
       if (!target) {
@@ -765,7 +786,7 @@
       while(Date.now()<deadline){
         checkCancelled();
         let result;
-        try{result=await api.runtime.sendMessage({type:'cgx-download-status',filename,startedAt});}
+        try{result=await api.runtime.sendMessage({type:'cgx-download-status',filename,startedAt,blobUrl:url});}
         catch(error){result={ok:false,unavailable:true,error:error&&error.message||'Download status is unavailable.'};}
         if(result&&result.unavailable){allDownloadsVerified=false;return{verified:false};}
         if(!result||!result.ok){
@@ -1246,7 +1267,9 @@
     if (opts.modernEmbeddedMd) {
       progressPercent(97,'Building JEX archive…');
       checkCancelled();
-      await download(`${r.base}.jex`, buildJex(r.conv, r.files));
+      const archive=buildJex(r.conv, r.files);
+      progressPercent(99,'Waiting for the browser to confirm the JEX download…');
+      await download(`${r.base}.jex`,archive);
       progressPercent(100,allDownloadsVerified?'Browser confirmed the export download.':'Export file prepared; check your browser downloads.');
       return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,joplin:true,dotDomExport:!!r.dotDomExport,downloadVerified:allDownloadsVerified};
     }

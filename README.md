@@ -188,7 +188,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.65**
+Current version: **0.6.66**
+
+Version **0.6.66** reads attachment signatures using indexed bytes, validates WebP, preserves versioned sandbox filenames and non-Latin conversation names, and tracks renamed downloads by their unique blob URL. For regression tests, run `node --test` with Node.js 22 or later. These tests use synthetic responses and do not require a ChatGPT account.
 
 Version **0.6.65** adds a metadata-only conversation-list cache with background refresh and raw JSON export for the current conversation. Attachment retrieval now records sandbox endpoint results and checks file signatures and known sizes; failure diagnostics avoid conversation IDs and sandbox paths. External media requests validate their sender, URL, and optional permission, and supported browsers confirm completed downloads.
 

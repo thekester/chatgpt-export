@@ -1517,14 +1517,15 @@ footer code{overflow-wrap:anywhere}
   function safeName(conv) {
     const d = toDate(conv.create_time);
     const date = d ? d.toISOString().slice(0, 10) : "sans-date";
-    const slug =
-      (conv.title || "sans-titre")
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/[^a-zA-Z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .toLowerCase()
-        .slice(0, 60) || "sans-titre";
+    // Keep existing Latin slugs while preserving marks in other scripts.
+    const normalized = (conv.title || "sans-titre")
+      .normalize("NFD")
+      .replace(/(\p{Script=Latin})[\u0300-\u036f]+/gu, "$1")
+      .normalize("NFC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\p{M}]+/gu, "-")
+      .replace(/^[-\p{M}]+/u, "");
+    const slug = Array.from(normalized).slice(0, 60).join("").replace(/-+$/, "") || "sans-titre";
     return `${date}_${slug}`;
   }
 

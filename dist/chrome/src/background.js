@@ -66,9 +66,19 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Download tracking details are invalid." });
       return false;
     }
-    Promise.resolve(api.downloads.search({ query: [filename], orderBy: ["-startTime"], limit: 20 }))
+    // Firefox and Chromium can rename a download on collision or Save As.
+    // The unique object URL survives renaming and cannot match an older export.
+    const blobUrl = msg.blobUrl;
+    if (blobUrl != null && (typeof blobUrl !== "string" || !blobUrl.startsWith("blob:") || blobUrl.length > 512)) {
+      sendResponse({ ok: false, error: "Invalid download URL." });
+      return false;
+    }
+    const query = blobUrl ? { url: blobUrl } : { query: [filename] };
+    Promise.resolve(api.downloads.search({ ...query, orderBy: ["-startTime"], limit: 20 }))
       .then(items => {
-        const matches = (Array.isArray(items) ? items : []).filter(item => downloadBasename(item.filename) === filename && (Date.parse(item.startTime || "") || 0) >= startedAt - 3000)
+        const matches = (Array.isArray(items) ? items : []).filter(item =>
+          (blobUrl ? item.url === blobUrl : downloadBasename(item.filename) === filename) &&
+          (Date.parse(item.startTime || "") || 0) >= startedAt - 3000)
           .sort((a, b) => (Date.parse(b.startTime || "") || 0) - (Date.parse(a.startTime || "") || 0));
         const item = matches[0];
         if (!item || item.state === "in_progress") {

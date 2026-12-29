@@ -83,3 +83,21 @@ test("download tracking rejects senders outside ChatGPT", async () => {
   assert.match(result.error, /invalid sender/i);
   assert.equal(searched, false);
 });
+
+test("JEX confirmation follows the exact blob URL through Save As and filename collisions", async () => {
+  const startedAt = Date.now();
+  const blobUrl = "blob:https://chatgpt.com/first";
+  const item = { startTime: new Date(startedAt).toISOString(), state: "complete" };
+  let searchedUrl;
+  const dispatch = makeBackground(async query => {
+    searchedUrl = query.url;
+    return [
+      { ...item, filename: "test.jex", url: "blob:https://chatgpt.com/second", bytesReceived: 1 },
+      { ...item, filename: "C:\\Downloads\\test (1).jex", url: blobUrl, bytesReceived: 1024 },
+    ];
+  });
+  const msg = { type: "cgx-download-status", filename: "test.jex", startedAt, blobUrl };
+  assert.equal((await dispatch(msg)).bytesReceived, 1024);
+  assert.equal(searchedUrl, blobUrl);
+  assert.equal((await dispatch({ ...msg, blobUrl: blobUrl + "x" })).pending, true);
+});
