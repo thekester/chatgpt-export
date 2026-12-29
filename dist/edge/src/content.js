@@ -181,6 +181,7 @@
     if (session.accessToken) headers.Authorization = `Bearer ${session.accessToken}`;
     if (accountId) headers['ChatGPT-Account-ID'] = accountId;
     Object.assign(headers, fetchOptions.headers || {});
+    const diagnosticUrl=String(url).split(/[?#]/)[0];
     const requestOptions={credentials:'include',cache:'no-store',...fetchOptions,headers,signal};
     let res = await pageFetch(url, requestOptions);
     checkCancelled();
@@ -188,7 +189,7 @@
       const serverDelay=retryAfterMs(res);
       const delayMs=serverDelay==null?Math.min(5000*2**attempt,120000):serverDelay;
       rateLimitUntil=Math.max(rateLimitUntil,Date.now()+delayMs);
-      diag(attempt<6?'api.retry':'api.retry_exhausted',{status:429,attempt:attempt+1,max_retries:6,delay_ms:delayMs,retry_after:res.headers&&res.headers.get('Retry-After'),url});
+      diag(attempt<6?'api.retry':'api.retry_exhausted',{status:429,attempt:attempt+1,max_retries:6,delay_ms:delayMs,retry_after:res.headers&&res.headers.get('Retry-After'),url:diagnosticUrl});
       if(attempt<6)return authFetch(url,attempt+1,accountId,allowAccountFallback,fetchOptions);
     }
     if (res.status === 401 && attempt === 0) { await getSession(true,signal); return authFetch(url, 1, accountId, allowAccountFallback, fetchOptions); }
@@ -199,7 +200,7 @@
       const fallback = await pageFetch(url, {...requestOptions,headers:h2});
       if (fallback.ok) { setCapability('account_header_fallback', 'available', 'Request succeeded without ChatGPT-Account-ID.'); return fallback; }
     }
-    if (!res.ok) { const e = new Error(`HTTP ${res.status} sur ${url}`); e.status = res.status; diag('api.error',{status:res.status,url}); throw e; }
+    if (!res.ok) { const e = new Error(`HTTP ${res.status} sur ${diagnosticUrl}`); e.status = res.status; diag('api.error',{status:res.status,url:diagnosticUrl}); throw e; }
     return res;
   }
   const apiGet = async (path, accountId = null) => (await authFetch(path, 0, accountId)).json();
@@ -307,7 +308,12 @@
           setCapability('sandbox_download', 'available', endpoint);
           return {...out,download:{source:'sandbox',endpoint,http_status:out.status||res.status,endpoint_http_status:res.status,endpoint_content_type:type.split(';')[0].trim().toLowerCase()||null,endpoint_content_length:attempt.header_length_bytes,content_type:out.type||type,content_length:out.contentLength||null,received_bytes:out.bytes.byteLength,attempts:attempts.length,endpoint_attempts:attempts.map(({number,endpoint,http_status,endpoint_http_status,download_http_status,mime_type,header_length_bytes,received_bytes,error_code,result})=>({number,endpoint,http_status,endpoint_http_status,download_http_status,mime_type,header_length_bytes,received_bytes,error_code,result}))}};
         }
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        if(/^text\/html\b/i.test(type) && !/\.html?$/i.test(cleanSandboxPath)){
+          const error=new Error('Expected a file but received an HTML page.');
+          error.code='download_content_type_mismatch';
+          throw error;
+        }
+        const {bytes}=await readMediaResponse(res);
         if (!bytes.length) throw new Error('Fichier sandbox vide');
         attempt.received_bytes=bytes.byteLength;
         attempt.result='downloaded';
@@ -331,16 +337,61 @@
     throw last || new Error('Sandbox download unavailable');
   }
 
+  function completeTransfer(result) {
+    // All media GETs request the entire resource. Fetch transparently decodes
+    // compression, so only compare byte counts for identity responses.
+    const {status, contentLength, encoding, bytes}=result;
+    if(status===206 || (contentLength!=null && (!encoding || encoding==='identity') && bytes.byteLength!==contentLength)){
+      const error=new Error('The server returned an incomplete file.');
+      error.code='incomplete_transfer';
+      error.status=status;
+      error.received=bytes.byteLength;
+      throw error;
+    }
+    return result;
+  }
+
+  async function readMediaResponse(res) {
+    return completeTransfer({
+      type:res.headers.get('content-type')||'', status:res.status,
+      contentLength:Number(res.headers.get('content-length'))||null,
+      encoding:res.headers.get('content-encoding'),
+      bytes:new Uint8Array(await res.arrayBuffer())
+    });
+  }
+
   async function fetchBytes(url, accountId = null) {
     const u = new URL(url, location.origin);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('Unsupported asset URL protocol');
-    if (u.origin === location.origin) {
-      const res = await authFetch(u.href, 0, accountId);
-      return {type:res.headers.get('content-type')||'', bytes:new Uint8Array(await res.arrayBuffer()),status:res.status,contentLength:Number(res.headers.get('content-length'))||null};
+    const local=u.origin===location.origin;
+    for(let attempt=1; ;attempt++){
+      checkCancelled();
+      try{
+        let result;
+        if(local){
+          const res=await authFetch(u.href,0,accountId);
+          result=await readMediaResponse(res);
+        }else{
+          const r=await api.runtime.sendMessage({type:'cgx-fetch',url:u.href});
+          if(!r?.ok){
+            const error=new Error(r?.error||'Download failed');
+            error.status=r?.status||null;
+            error.code=r?.code;
+            throw error;
+          }
+          result=completeTransfer({type:r.type||'',bytes:b64ToBytes(r.data),status:r.status||null,contentLength:r.contentLength||null,encoding:r.encoding});
+        }
+        result.attempts=attempt;
+        return result;
+      }catch(error){
+        checkCancelled();
+        const transient=['incomplete_transfer','network_timeout','network_error'].includes(error.code)
+          || [408,500,502,503,504].includes(error.status) || (local && error.name==='TypeError');
+        if(!transient || attempt>=3)throw error;
+        diag('media.retry',{attempt,http_status:error.status||null,bytes_received:error.received||0,reason:error.code||error.name});
+        await jobSleep(250*attempt);
+      }
     }
-    const r = await api.runtime.sendMessage({type:'cgx-fetch', url:u.href});
-    if (!r || !r.ok) { const e=new Error((r && r.error) || 'Download failed'); e.status=r&&r.status||null; diag('external-media.error',{host:u.hostname,error:e}); throw e; }
-    return {type:r.type||'', bytes:b64ToBytes(r.data),status:r.status||null,contentLength:r.contentLength||null};
   }
 
   function cleanFilename(name, fallback='file') {
@@ -352,8 +403,7 @@
   function attachmentName(file, fallback) {
     // A sandbox link's label may be "Download" or end in a version number.
     // Keep the label in the document but use the actual basename on disk.
-    let base=String(file.sandboxPath||'').split(/[?#]/)[0].split(/[\\/]/).pop();
-    try { base=decodeURIComponent(base); } catch (_) {}
+    const base=String(file.sandboxPath||'').split(/[\\/]/).pop();
     return cleanFilename(fileExtensionHint(base) ? base : file.name, fallback);
   }
 
@@ -477,6 +527,10 @@
     return Number.isNaN(date.getTime()) ? null : date.toISOString();
   }
 
+  function localAssetLink(path) {
+    return path.replace(/[%#\s()]/g, c=>c==='('?'%28':c===')'?'%29':encodeURIComponent(c));
+  }
+
   function embedAssetsInMarkdown(markdown, assetFiles, prefix='', modern=false, conv=null, source={}) {
     let out=String(markdown||'');
     // Les documents de branche peuvent utiliser ../images/... alors que le document principal
@@ -487,7 +541,7 @@
         let rel=f.name;
         if(prefix && rel.startsWith(prefix)) rel=rel.slice(prefix.length);
         if(!/^(?:images|files)\//.test(rel)) continue;
-        entries.push({rel,uri:dataUri(f)});
+        entries.push({rel:localAssetLink(rel),uri:dataUri(f)});
       }
       entries.sort((a,b)=>b.rel.length-a.rel.length);
       const code=CGX.protectCode(out);
@@ -543,10 +597,10 @@
           stage='validate';
           const integrity=validateDownloadedFile(bytes,type,name,url,null,'image');
           diag('image.download.candidate.complete',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,http_status:fetched.status||null,mime_type:String(type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes.byteLength,signature_valid:integrity.signature_valid});
-          files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1},integrity}); target=name; break;
+          files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:fetched.attempts||1},integrity}); target=name; break;
         } catch(e) {
           checkCancelled(); const status=errorHttpStatus(e);
-          diag('image.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,stage,http_status:status||fetched?.status||null,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
+          diag('image.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,...candidateInfo,stage,http_status:status||fetched?.status||null,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes?.byteLength||e.received||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
         }
       }
       if (!target) {
@@ -574,7 +628,7 @@
         try {
         let download=null;
         if (cand.startsWith('sandbox:')) {
-          fetched=await fetchSandboxBytes(convId,f.messageId,cand.slice(8),accountId);
+          fetched=await fetchSandboxBytes(convId,f.messageId,f.sandboxPath||cand.slice(8),accountId);
           ({type,bytes,download}=fetched);
         }
         else {
@@ -604,12 +658,12 @@
         const contentHash=await sha256Hex(bytes);
         const existingPath=contentPaths.get(contentHash);
         if(existingPath){target=existingPath;diag('file.download.deduplicated',{index:i+1,candidate_index:candidateIndex+1,bytes_received:bytes.byteLength});break;}
-        download=download||{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched&&fetched.status||null,content_type:type||null,content_length:fetched&&fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1};
+        download=download||{source:cand.startsWith('asset:')?'asset':'url',http_status:fetched&&fetched.status||null,content_type:type||null,content_length:fetched&&fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:fetched.attempts||1};
         files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download,integrity}); contentPaths.set(contentHash,name); target=name; break;
         } catch(e) {
           checkCancelled();
           const status=errorHttpStatus(e);
-          diag('file.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,stage,http_status:status||fetched?.status||null,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes&&bytes.byteLength||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
+          diag('file.download.candidate.failed',{index:i+1,candidate_index:candidateIndex+1,file_extension:fileExtensionHint(f.name),...candidateInfo,stage,http_status:status||fetched?.status||null,mime_type:String(type||fetched&&fetched.type||'').split(';')[0].trim().toLowerCase()||null,bytes_received:bytes?.byteLength||e.received||0,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())});
         }
       }
       if (!target) {
@@ -625,8 +679,9 @@
 
   function fill(text,map,html=false) {
     const code=CGX.protectCode(text,{html});
-    return code.restore(code.text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>{
-      const target=map.get(ph)||'#';
+    return code.restore(code.text.replace(/CGX(?:IMG|FILE|SVG)\d+Z/g,ph=>{
+      const raw=map.get(ph)||'#';
+      const target=/^(?:\.\.\/)?(?:files|images)\//.test(raw)?localAssetLink(raw):raw;
       if (html) return CGX.isSafeExportUrl(target) ? CGX.escapeHtml(target) : '#';
       // Markdown question cards also put asset URLs into quoted HTML attributes.
       return target.replace(/["<>]/g,c=>encodeURIComponent(c));
@@ -659,7 +714,7 @@
         const ext=extensionFor(type,url);
         const name=`images/embedded-${String(++n).padStart(3,'0')}.${ext}`;
         const integrity=validateDownloadedFile(bytes,type,name,url,null,'image');
-        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:'embedded-image-url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:1},integrity}); repl.set(url,name);
+        files.push({name:prefix+name,content:bytes,mime:mimeFor(type,url,name),download:{source:'embedded-image-url',http_status:fetched.status||null,content_type:type||null,content_length:fetched.contentLength||null,received_bytes:bytes.byteLength,attempts:fetched.attempts||1},integrity}); repl.set(url,name);
       } catch(e) { checkCancelled(); failed++; const status=errorHttpStatus(e); diag('image.download.candidate.failed',{index:n+failed,http_status:status,error_code:e.code||(status?`http_${status}`:(e.name||'download_error').toLowerCase())}); }
       if(onProgress) onProgress(repl.size+failed,urls.size);
     }
@@ -738,6 +793,11 @@
       report(50+Math.round(20*done/Math.max(total,1)),`Processing files (${done}/${total})…`);
     });
     const allMap=new Map([...imgs.map,...atts.map]);
+    ctx.diagrams.forEach((svg,index)=>{
+      const name='images/diagram-'+String(index+1).padStart(3,'0')+'.svg';
+      imgs.files.push({name:prefix+name,mime:'image/svg+xml',content:new TextEncoder().encode(svg)});
+      allMap.set('CGXSVG'+index+'Z',name);
+    });
     report(72,'Rendering conversation…');
     const base=CGX.safeName(conv); let docs=[];
     // In a history export, keep the main document next to its metadata and
@@ -746,11 +806,12 @@
     const mainName = folderName || base;
     if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${mainName}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown(conv,currentTurns,opts),allMap))});
     if(opts.html) docs.push({name:`${prefix}${mainName}.html`,content:fill(CGX.toHtml(conv,currentTurns),allMap,true)});
+    const branchMap=new Map([...allMap].map(([key,target])=>[key,/^(?:files|images)\//.test(target)?'../'+target:target]));
     for (const b of branchData) {
       checkCancelled();
       const stem=`branches/branch-${String(b.n).padStart(3,'0')}-${String(b.nodeId).slice(0,8)}`;
-      if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${stem}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns,opts),allMap))});
-      if(opts.html) docs.push({name:`${prefix}${stem}.html`,content:fill(CGX.toHtml({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns),allMap,true)});
+      if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${stem}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns,opts),branchMap))});
+      if(opts.html) docs.push({name:`${prefix}${stem}.html`,content:fill(CGX.toHtml({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns),branchMap,true)});
     }
     report(78,'Localizing embedded images…');
     const localized=await localizeEmbeddedImages(docs,prefix,opts.images||opts.embeddedMd,accountId,(done,total)=>{
@@ -773,7 +834,9 @@
     files.push({name:`${prefix}${prefix?'metadata':base+'.metadata'}.json`,content:JSON.stringify(conversationMetadata(conv,currentTurns,source,leaves.length||1,opts),null,2)});
     report(94,'Conversation prepared.');
     checkCancelled();
-    return {conv,base,mainName,files,imageFailures:imgs.failed+localized.failed,fileFailures:atts.failed, turns:currentTurns, branchCount:leaves.length||1};
+    const missingImages=(opts.images||opts.embeddedMd) ? ctx.diagnostics.image_parts_without_asset_id : 0;
+    const missingFiles=(opts.files||opts.embeddedMd) ? ctx.diagnostics.file_parts_without_candidates+ctx.diagnostics.metadata_attachments_without_candidates : 0;
+    return {conv,base,mainName,files,imageFailures:imgs.failed+localized.failed+missingImages,fileFailures:atts.failed+missingFiles, turns:currentTurns, branchCount:leaves.length||1};
   }
 
   async function download(filename,blob){
@@ -836,7 +899,8 @@
       const base = file.name.split('/').pop() || 'resource.bin';
       const ext = (base.match(/\.([a-z0-9]{1,12})$/i) || [,'bin'])[1].toLowerCase();
       const resourceName = `${resourceId}.${ext}`;
-      const candidates = [`../${file.name}`, `./${file.name}`, file.name];
+      const link = localAssetLink(file.name);
+      const candidates = ["../" + link, "./" + link, link];
       for (const candidate of candidates) body = body.split(candidate).join(`:/` + resourceId);
       const mime = file.mime || 'application/octet-stream';
       const size = typeof file.content === 'string'
@@ -1535,6 +1599,7 @@
 
   async function exportAllJex(opts, listed){
     const entries=[]; let errors=[], failureDetails=[], failedIds=[], exported=0, failed=0;
+    let imageFailures=0, fileFailures=0;
     const notebookId=jexId();
     const limit=Math.max(0,Math.floor(Number(opts.conversationLimit)||0));
     const items=limit?listed.items.slice(0,limit):listed.items;
@@ -1577,6 +1642,9 @@
           const jexOpts={...opts,md:true,mdHtml:false,jexRichHtml:false,jexCompactHtml:true,html:false,images:true,files:true,json:false,embeddedMd:true,modernEmbeddedMd:true,branches:false};
           const r=await exportConversation(id,jexOpts,'',{projectId:item._cgxProjectId,projectTitle:item._cgxProjectTitle,archived:item._cgxArchived,shared:item._cgxShared,shareId:item._cgxShareId,accountId},convOverride);
           checkCancelled();entries.push(...buildJexEntries(r.conv,r.files,notebookId));
+          imageFailures+=r.imageFailures;
+          fileFailures+=r.fileFailures;
+          if(r.imageFailures||r.fileFailures) failedIds.push({id,accountId,partial:true});
           exported++;
         }catch(e){
           checkCancelled();
@@ -1598,7 +1666,7 @@
       await download(`chatgpt-joplin-export_${stamp}_errors.log`,new Blob([diagnosticLog({result:{conversation_failures:failureDetails}})],{type:'application/json;charset=utf-8'}));
     }
     progressPercent(100,`${items.length}/${items.length} conversations · ${exported} exported · ${failed} failed · one JEX notebook ready`,items.length,items.length);
-    return{count:exported,failed,failedIds,parts:1,joplinHistory:true,failureDetails,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[],downloadVerified:allDownloadsVerified};
+    return{count:exported,failed,failedIds,imageFailures,fileFailures,parts:1,joplinHistory:true,failureDetails,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[],downloadVerified:allDownloadsVerified};
   }
 
   async function storageGet(key){try{const r=await api.storage.local.get(key);return r[key];}catch(_){return null;}}
@@ -1619,7 +1687,6 @@
 
   async function exportAll(opts, preparedList=null){
     progressPercent(1,'Searching account history…');
-    const last=opts.incremental?await storageGet('cgx-last-full-export'):null;
     const previousIndex=opts.incremental?((await storageGet('cgx-export-index'))||{}):{};
     const listed=preparedList||await listAll({...opts,since:null},label=>progressPercent(1,label));
     progressPercent(7,`Found ${listed.items.length} conversation${listed.items.length===1?'':'s'}.`);
@@ -1662,15 +1729,24 @@
         if(files.length&&bytes+rBytes>maxBytes)await flush();
         files.push(...r.files);bytes+=rBytes;imageFailures+=r.imageFailures;fileFailures+=r.fileFailures;
         index.push({title:r.conv.title||'Untitled',href:`${prefix}${r.mainName}.${opts.html?'html':'md'}`,date:CGX.formatDate(r.conv.update_time),project:item._cgxProjectTitle||'',archived:!!item._cgxArchived,shared:!!item._cgxShared,messages:r.turns.length,size:formatBytes(rBytes),search:plainSearch(r.turns)});
-        nextIndex[item._cgxIndexKey]={fingerprint:item._cgxFingerprint,updated_at:item.update_time||item.create_time||null,exported_at:new Date().toISOString()};
-      }catch(e){checkCancelled();diag('conversation.error',{index:i+1,error:e});errors.push(`${item.title||id} : ${e.message}`);failedIds.push({id,accountId});}
+        // Retain a readable partial archive, but retry this conversation next
+        // time and exclude it from every post-export deletion flow.
+        if(r.imageFailures||r.fileFailures){
+          failedIds.push({id,accountId,partial:true});
+          delete nextIndex[item._cgxIndexKey];
+        } else nextIndex[item._cgxIndexKey]={fingerprint:item._cgxFingerprint,updated_at:item.update_time||item.create_time||null,exported_at:new Date().toISOString()};
+      }catch(e){checkCancelled();if(e.downloadFailure)throw e;diag('conversation.error',{index:i+1,error:e});errors.push(`${item.title||id} : ${e.message}`);failedIds.push({id,accountId});}
       overall(100,'Done.');
       await jobSleep(DELAY_MS);
     }
     checkCancelled();
     progressPercent(100,'Finalizing archive…',items.length,items.length);await flush(true);
     progressPercent(100,'Saving export state…',items.length,items.length);
-    await storageSet({'cgx-export-index':nextIndex,'cgx-last-full-export':Date.now()});
+    if(allDownloadsVerified){
+      const state={'cgx-export-index':nextIndex};
+      if(!totalErrors&&!totalImageFailures&&!totalFileFailures)state['cgx-last-full-export']=Date.now();
+      await storageSet(state);
+    }
     progressPercent(100,'Export ready.',items.length,items.length);
     return{count:items.length-totalErrors,failed:totalErrors,failedIds,imageFailures:totalImageFailures,fileFailures:totalFileFailures,parts,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[],downloadVerified:allDownloadsVerified};
   }
@@ -1823,7 +1899,7 @@
   async function autoDeleteProjectsAfterExport(projects,exportedItems,opts={}){
     if(!opts.autoDeleteProjectsAfterExport)return[];
     if(opts.conversationLimit||opts.incremental)return[{name:'Projects',ok:false,skipped:true,error:'Projects were kept because limited or incremental exports cannot guarantee that every project conversation was exported.'}];
-    const exportedIds=new Set(exportedItems.map(item=>String(item.conversation_id||item.id||'')));
+    const exportedIds=new Set(exportedItems.map(managerItemKey));
     const seen=new Set(),results=[];
     for(let index=0;index<(projects||[]).length;index++){
       const project=projects[index];
@@ -1839,7 +1915,7 @@
         continue;
       }
       const conversationIds=Array.isArray(project.conversation_ids)?project.conversation_ids:[];
-      if(!project.conversations_complete||conversationIds.some(id=>!exportedIds.has(String(id)))){
+      if(!project.conversations_complete||conversationIds.some(id=>!exportedIds.has(JSON.stringify([project.workspace_id||'',id])))){
         results.push({id:project.id,name:project.name,ok:false,skipped:true,error:'Project kept because its full conversation list was unavailable or at least one conversation was not exported successfully.'});
         continue;
       }
@@ -1874,13 +1950,13 @@
     if(!tasks.length)throw new Error('No valid conversation actions were selected.');
     const exportTasks=tasks.filter(x=>x.action==='export'||x.action==='export-delete');
     const deleteTasks=tasks.filter(x=>x.action==='delete'||x.action==='export-delete');
-    let exportResult=null,exportError=null,failedKeys=new Set();
+    let exportResult=null,exportError=null,backedUpKeys=new Set();
     if(exportTasks.length){
       const ids=new Set(exportTasks.map(x=>managerItemKey(x.item)));
       const selected={...managerListCache,items:managerListCache.items.filter(item=>ids.has(managerItemKey(item)))};
       try{
         exportResult=await exportAll(defaultExportOptions(msg.options||{}),selected);
-        for(const failed of exportResult.failedIds||[]){failedKeys.add(JSON.stringify([failed.accountId||'',failed.id||'']));}
+        backedUpKeys=new Set(exportResult.exportedItems.map(managerItemKey));
     }catch(error){checkCancelled();exportError=redactDiagnosticText(error.message||error);}
     }
     const deleteResults=[];
@@ -1888,8 +1964,8 @@
     for(const task of deleteTasks){
       checkCancelled();
       const key=managerItemKey(task.item);
-      if(task.action==='export-delete'&&(exportError||failedKeys.has(key))){
-        deleteResults.push({key,requestKey:task.requestKey,conversationId:managerConversationId(task.item),title:task.item.title||'Untitled',ok:false,skipped:true,error:exportError?'Not deleted because the export did not complete.':'Not deleted because its export failed.'});
+      if(task.action==='export-delete'&&(exportError||!backedUpKeys.has(key))){
+        deleteResults.push({key,requestKey:task.requestKey,conversationId:managerConversationId(task.item),title:task.item.title||'Untitled',ok:false,skipped:true,error:exportError?'Not deleted because the export did not complete.':'Not deleted because its backup was incomplete or skipped.'});
         continue;
       }
       if(task.action==='export-delete'&&!allDownloadsVerified){
@@ -2004,14 +2080,15 @@
     resetDiagnostics(msg.type,opts);
     if(!opts.md&&!opts.html){sendResponse({ok:false,error:'Choisis au moins un format.',diagnostics:diagnosticSnapshot({error:{message:'No export format selected.'}})});return false;}
     busy=true;jobCancelled=false;allDownloadsVerified=true;jobAbortController=new AbortController();activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:'Starting export…',done:null,total:null,updatedAt:Date.now()};lastExportState=null;
+    if(msg.type==='cgx-export-all')pendingDeletion=null;
     const job=msg.type==='cgx-export-current'?(opts.rawOnly?exportCurrentJson():exportCurrent(opts)):exportAll(opts);
     job.then(async r=>{
       const hasIssues=!!(r.failed||r.imageFailures||r.fileFailures||!allDownloadsVerified);
       diag('export.complete',{count:r.count||0,failed:r.failed||0,imageFailures:r.imageFailures||0,fileFailures:r.fileFailures||0,parts:r.parts||0,download_verified:allDownloadsVerified});
       const exportedItems=r.exportedItems||[];delete r.exportedItems;
       if(msg.type==='cgx-export-all'&&exportedItems.length){
-        pendingDeletion={items:exportedItems,format:opts.format||'both',count:exportedItems.length,failed:r.failed||0,downloadVerified:allDownloadsVerified};
-        r.reviewCount=exportedItems.length;
+        if(allDownloadsVerified)pendingDeletion={items:exportedItems,format:opts.format||'both',count:exportedItems.length,failed:r.failed||0,downloadVerified:allDownloadsVerified};
+        r.reviewCount=pendingDeletion?exportedItems.length:0;
         if(opts.autoDeleteAfterExport){
           if(!allDownloadsVerified){
             const reason='Not deleted because the browser did not confirm that the export file was saved. Review the browser downloads and delete manually if the backup is complete.';
@@ -2031,7 +2108,7 @@
       delete r.projectDeletionCandidates;
       const autoDeleteResults=r.autoDeleteResults||[];
       const autoDeleteProjectResults=r.autoDeleteProjectResults||[];
-      lastExportState={finishedAt:Date.now(),ok:true,count:r.count||0,failed:r.failed||0,parts:r.parts||0,joplinHistory:!!r.joplinHistory,joplin:!!r.joplin,downloadVerified:allDownloadsVerified,reviewCount:r.reviewCount||0,autoDeleteRequested:!!opts.autoDeleteAfterExport,autoDeleted:autoDeleteResults.filter(x=>x.ok).length,autoDeleteFailed:autoDeleteResults.filter(x=>!x.ok).length,autoDeleteProjectsRequested:!!opts.autoDeleteProjectsAfterExport&&Array.isArray(r.autoDeleteProjectResults),autoDeletedProjects:autoDeleteProjectResults.filter(x=>x.ok).length,autoDeleteProjectsFailed:autoDeleteProjectResults.filter(x=>!x.ok).length};
+      lastExportState={finishedAt:Date.now(),ok:true,count:r.count||0,failed:r.failed||0,imageFailures:r.imageFailures||0,fileFailures:r.fileFailures||0,parts:r.parts||0,joplinHistory:!!r.joplinHistory,joplin:!!r.joplin,downloadVerified:allDownloadsVerified,reviewCount:r.reviewCount||0,autoDeleteRequested:!!opts.autoDeleteAfterExport,autoDeleted:autoDeleteResults.filter(x=>x.ok).length,autoDeleteFailed:autoDeleteResults.filter(x=>!x.ok).length,autoDeleteProjectsRequested:!!opts.autoDeleteProjectsAfterExport&&Array.isArray(r.autoDeleteProjectResults),autoDeletedProjects:autoDeleteProjectResults.filter(x=>x.ok).length,autoDeleteProjectsFailed:autoDeleteProjectResults.filter(x=>!x.ok).length};
       sendResponse({ok:true,...r,diagnostics:hasIssues?diagnosticSnapshot({result:{failed:r.failed||0,image_failures:r.imageFailures||0,file_failures:r.fileFailures||0,parts:r.parts||0,download_verified:allDownloadsVerified}}):null});
     }).catch(e=>{
       diag('export.failure',{error:e});

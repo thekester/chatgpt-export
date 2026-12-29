@@ -848,15 +848,17 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
     let problem = false;
     let exportedKeys = [];
     if (exp) {
-      const failed = new Set((exp.failedIds || []).map((entry) => JSON.stringify([entry.accountId || "", entry.id || ""])));
-      exportedKeys = keys.filter((key) => !failed.has(key));
+      const backedUp = new Set((exp.exportedItems || []).map(item =>
+        JSON.stringify([item._cgxAccountId || "", item.conversation_id || item.id || ""])));
+      exportedKeys = keys.filter(key => backedUp.has(key));
       const target = exp.downloadVerified
         ? "The browser confirmed the download. Open the file and verify that it is complete."
         : (exp.joplinHistory || exp.joplin ? "Check your browser’s downloads, then import the .jex file into Joplin (File › Import › JEX)." : "Check your browser’s downloads; save completion was not confirmed.");
-      lines.push(`Export file prepared for ${plural(exportedKeys.length, "conversation")} as ${FORMAT_LABELS[format]}. ${target}`);
+      lines.push(`Export file prepared for ${plural(exp.count, "conversation")} as ${FORMAT_LABELS[format]}. ${target}`);
       if (exp.failed) { problem = true; lines.push(`${plural(exp.failed, "conversation")} could not be exported (see the _erreurs.txt file in the archive). They will not be offered for deletion.`); }
-      if (exp.imageFailures) lines.push(`${plural(exp.imageFailures, "image")} could not be downloaded and stayed as links.`);
+      if (exp.imageFailures) lines.push(`${plural(exp.imageFailures, "image")} could not be saved.`);
       if (exp.fileFailures) lines.push(`${plural(exp.fileFailures, "file")} could not be downloaded.`);
+      if (!exp.downloadVerified) exportedKeys = [];
       if (exp.imageFailures || exp.fileFailures) {
         problem = true;
         exportedKeys = [];

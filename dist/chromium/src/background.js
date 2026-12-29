@@ -133,11 +133,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const type = res.headers.get("content-type") || "";
       const contentLength = Number(res.headers.get("content-length")) || null;
       const buffer = await res.arrayBuffer();
-      sendResponse({ ok: true, type, status: res.status, contentLength, data: toBase64(buffer) });
+      sendResponse({ ok: true, type, status: res.status, contentLength, encoding: res.headers.get("content-encoding"), data: toBase64(buffer) });
     } catch (e) {
       // Avoid reflecting signed query strings or other private URL data in logs/UI.
       const message = e?.name === "AbortError" ? "Request timed out" : e?.name === "TypeError" ? "Request blocked (network, permission, or redirect)" : "Download failed";
-      sendResponse({ ok: false, error: message, status: null });
+      const code = e?.name === "AbortError" ? "network_timeout" : e?.name === "TypeError" ? "network_error" : "download_error";
+      sendResponse({ ok: false, error: message, code, status: null });
     } finally {
       clearTimeout(timer);
     }

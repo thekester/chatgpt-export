@@ -11,9 +11,10 @@ const zip = Buffer.from("504b0506" + "00".repeat(18), "hex");
 
 // Exercise the public content-script message handler with same-origin responses.
 // Model a restricted page buffer without claiming to emulate Firefox itself.
-async function exportFixture({ images = [], files = [], format = "html", sandbox = false, restricted = false }) {
+async function exportFixture({ images = [], files = [], format = "html", sandbox = false, restricted = false,
+    text, intercept, history = false, confirmed = true, missingId = false, options = {} }) {
   let listener, archive, filename, tracking;
-  const progress = [];
+  const progress = [], requests = [], writes = [], storage = {};
   const pageBuffers = new WeakSet();
   class Bytes extends Uint8Array {
     subarray(...args) {
@@ -22,9 +23,9 @@ async function exportFixture({ images = [], files = [], format = "html", sandbox
     }
   }
   const message = {
-    id: "turn", author: { role: "assistant" },
+    id: missingId ? undefined : "turn", author: { role: "assistant" },
     content: { content_type: "multimodal_text", parts: [
-      sandbox ? "[XXX_v1.1](sandbox:/mnt/data/XXX_v1.1.zip)" : "Example",
+      text ?? (sandbox ? "[XXX_v1.1](sandbox:/mnt/data/XXX_v1.1.zip)" : "Example"),
       ...images.map((_, i) => ({ content_type: "image_asset_pointer", asset_pointer: "file-service://img" + i })),
     ] },
     metadata: { attachments: files.map(({ name, type, data, size }, i) => ({
@@ -32,10 +33,19 @@ async function exportFixture({ images = [], files = [], format = "html", sandbox
     })) },
   };
   const assets = new Map([...images.map((v, i) => ["img" + i, v]), ...files.map((v, i) => ["file" + i, v])]);
-  async function fetch(url) {
+  async function fetch(url, init = {}) {
+    const request = new URL(url, "https://chatgpt.com");
+    requests.push(request);
+    if ((init.method || "GET") !== "GET") {
+      writes.push(init.method);
+      return Response.json({});
+    }
+    const custom = intercept?.(request);
+    if (custom) return custom;
     const { pathname, searchParams } = new URL(url, "https://chatgpt.com");
     const id = pathname.split("/").pop();
     if (pathname === "/api/auth/session") return Response.json({ account: { id: "mock" } });
+    if (pathname === "/backend-api/conversations") return Response.json({ items: [{ id: "fixture1", title: "Test 日本語" }] });
     if (pathname === "/backend-api/conversation/fixture1") return Response.json({
       title: "Test 日本語", current_node: "turn", mapping: { turn: { message } },
     });
@@ -50,11 +60,11 @@ async function exportFixture({ images = [], files = [], format = "html", sandbox
     return response;
   }
   const context = vm.createContext({
-    browser: { runtime: {
+    browser: { storage: { local: { get: async () => storage, set: async value => Object.assign(storage, value) } }, runtime: {
       onMessage: { addListener(fn) { listener = fn; } },
       async sendMessage(msg) {
         if (msg.type === "cgx-progress") progress.push(msg.percent);
-        if (msg.type === "cgx-download-status") { tracking = msg; return { ok: true, complete: true }; }
+        if (msg.type === "cgx-download-status") { tracking = msg; return confirmed ? { ok: true, complete: true } : { unavailable: true }; }
       },
     } },
     location: new URL("https://chatgpt.com/c/fixture1"), fetch, crypto: webcrypto,
@@ -62,15 +72,17 @@ async function exportFixture({ images = [], files = [], format = "html", sandbox
     URL: class extends URL { static createObjectURL(blob) { archive = blob; return "blob:https://chatgpt.com/mock"; } },
     document: { cookie: "", querySelectorAll: () => [], body: { appendChild() {} },
       createElement: () => ({ click() { filename = this.download; }, remove() {} }) },
-    addEventListener() {}, setTimeout(fn, ms) { return setTimeout(fn, ms).unref(); },
+    addEventListener() {}, setInterval, clearInterval,
+    setTimeout(fn, ms) { return ms === 30000 ? setTimeout(fn, ms).unref() : setTimeout(fn, ms); },
   });
   for (const file of ["lib/marked.umd.js", "src/zip.js", "src/render.js", "src/content.js"])
     vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context, { filename: file });
   const result = await new Promise(resolve => listener({
-    type: "cgx-export-current", options: { format, html: format === "html", embeddedMd: true },
+    type: history ? "cgx-export-all" : "cgx-export-current",
+    options: { format, html: format === "html", embeddedMd: true, conversationLimit: 1, ...options },
   }, {}, resolve));
   assert.equal(result.ok, true, result.error);
-  return { result, filename, tracking, progress, bytes: Buffer.from(await archive.arrayBuffer()) };
+  return { result, filename, requests, writes, storage, pending: context.CGX_core.pendingDeletion(), tracking, progress, bytes: Buffer.from(await archive.arrayBuffer()) };
 }
 
 test("same-origin assets survive restricted buffer methods in HTML and JEX (#4)", async () => {
@@ -136,4 +148,128 @@ test("long filenames keep their suffix and Office containers keep their format",
   assert.equal(result.fileFailures, 0);
   assert.ok(bytes.includes(Buffer.from("files/001-" + "a".repeat(176) + ".zip")));
   assert.ok(bytes.includes(Buffer.from("files/002-report.docx")));
+});
+
+test("sandbox fallback preserves conversation, message and decoded path after 404 (#3)", async () => {
+  const { result, requests, bytes } = await exportFixture({
+    text: "[Get ZIP](sandbox:/mnt/data/report%20(1)_v1.1.zip)", missingId: true,
+    intercept(url) {
+      if (url.pathname.endsWith("/download_from_sandbox/v2")) return new Response(null, { status: 404 });
+      if (url.pathname.endsWith("/interpreter/download")) return Response.json({ download_url: "/signed" });
+      if (url.pathname === "/signed") return new Response(zip, { headers: { "content-type": "application/zip" } });
+    },
+  });
+  assert.equal(result.fileFailures, 0);
+  const fallback = requests.find(u => u.pathname === "/backend-api/conversation/fixture1/interpreter/download");
+  assert.ok(fallback);
+  assert.equal(fallback.searchParams.get("message_id"), "turn");
+  assert.equal(fallback.searchParams.get("sandbox_path"), "/mnt/data/report (1)_v1.1.zip");
+  assert.ok(bytes.includes(Buffer.from("files/001-report (1)_v1.1.zip")));
+});
+
+test("transient media errors and truncated transfers retry only the asset", async () => {
+  let tries = 0;
+  const { result, bytes } = await exportFixture({
+    images: [{ data: webp, type: "image/webp" }],
+    intercept(url) {
+      if (url.pathname !== "/asset/img0") return;
+      if (++tries === 1) return new Response(null, { status: 503 });
+      if (tries === 2) return new Response(webp.subarray(0, 15), { headers: { "content-length": String(webp.length) } });
+    },
+  });
+  assert.equal(tries, 3);
+  assert.equal(result.imageFailures, 0);
+  assert.ok(bytes.includes(webp));
+  assert.ok(bytes.includes(Buffer.from('"attempts": 3')));
+});
+
+test("a partial HTTP response never passes as a complete file, even with a valid signature", async () => {
+  let tries = 0;
+  const { result } = await exportFixture({
+    images: [{ data: png, type: "image/png" }],
+    intercept(url) {
+      if (url.pathname !== "/asset/img0") return;
+      tries++;
+      return new Response(png, { status: 206, headers: { "content-type": "image/png" } });
+    },
+  });
+  assert.equal(tries, 3);
+  assert.equal(result.imageFailures, 1);
+  assert.equal(result.diagnostics.events.find(e => e.event.endsWith("candidate.failed")).details.error_code, "incomplete_transfer");
+});
+
+test("decoded media size can differ from compressed Content-Length", async () => {
+  const { result } = await exportFixture({
+    images: [{ data: png, type: "image/png" }],
+    intercept(url) {
+      if (url.pathname === "/asset/img0") return new Response(png, {
+        headers: { "content-type": "image/png", "content-length": "10", "content-encoding": "gzip" },
+      });
+    },
+  });
+  assert.equal(result.imageFailures, 0);
+});
+
+for (const format of ["html", "jex"]) {
+  test(format + " history with missing media cannot trigger deletion or mark the backup complete", async () => {
+    const { result, pending, storage, writes } = await exportFixture({
+      history: true, format, images: [{ type: "image/webp", data: png }],
+      files: [{ type: "application/zip", name: "lost.zip", data: png }],
+      options: { autoDeleteAfterExport: true },
+    });
+    assert.equal(result.imageFailures, 1);
+    assert.equal(result.fileFailures, 1);
+    assert.equal(result.failedIds[0].partial, true);
+    assert.deepEqual(writes, []);
+    assert.equal(pending, null);
+    assert.equal(storage["cgx-export-index"]?.["mock:fixture1"], undefined);
+  });
+}
+
+test("unconfirmed downloads stay out of incremental state and deletion review", async () => {
+  const { pending, storage, writes } = await exportFixture({
+    history: true, confirmed: false, options: { autoDeleteAfterExport: true },
+  });
+  assert.deepEqual(writes, []);
+  assert.equal(pending, null);
+  assert.equal(storage["cgx-export-index"], undefined);
+});
+
+test("a complete verified backup remains available for review", async () => {
+  const { pending, storage, writes } = await exportFixture({ history: true });
+  assert.deepEqual(writes, []);
+  assert.equal(pending.count, 1);
+  assert.ok(storage["cgx-export-index"]["mock:fixture1"].fingerprint);
+});
+
+test("SVG captions survive in saved Markdown and JEX images (#1)", async () => {
+  const text = '<svg viewBox="0 0 340 90" onload="unsafe()"><rect width="300" height="70" fill="#287c9c"/><text x="170" y="50">POCO-back-up</text></svg>';
+  for (const format of ["md", "jex"]) {
+    const { bytes } = await exportFixture({ text, format });
+    const data = bytes.toString("utf8");
+    assert.ok(data.includes('<svg xmlns="http://www.w3.org/2000/svg"'));
+    assert.ok(data.includes('<text x="170" y="50">POCO-back-up</text>'));
+    assert.doesNotMatch(data, /onload=|CGXSVG0Z/);
+    if (format === "md") assert.match(data, /!\[Diagram\]\(images\/diagram-001\.svg\)/);
+    else assert.match(data, /!\[Diagram\]\(:\/[a-f0-9]{32}\)/);
+  }
+});
+
+test("metadata-only WebP uploads are included once as images", async () => {
+  const { bytes, result } = await exportFixture({ files: [{ type: "image/webp", data: webp, name: "photo.webp" }] });
+  assert.equal(result.imageFailures, 0);
+  assert.ok(bytes.includes(Buffer.from('src="images/img-001.webp"')));
+  assert.equal(bytes.toString("latin1").split("WEBPVP8 ").length - 1, 1);
+});
+
+test("permanent sandbox failures stay visible without disclosing query parameters", async () => {
+  const { result, requests } = await exportFixture({
+    text: "[File](sandbox:/mnt/data/private-name.zip)",
+    intercept(url) {
+      if (url.searchParams.has("sandbox_path")) return new Response(null, { status: 404 });
+    },
+  });
+  assert.equal(result.fileFailures, 1);
+  assert.equal(new Set(requests.filter(u => u.searchParams.has("sandbox_path")).map(u => u.pathname)).size, 3);
+  assert.doesNotMatch(JSON.stringify(result.diagnostics), /private-name/);
 });

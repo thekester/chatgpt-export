@@ -492,7 +492,9 @@ function showFinishedExport(job) {
   const projectDeletionMessage = job.autoDeleteProjectsRequested
     ? ` Project deletion succeeded for ${job.autoDeletedProjects || 0} project(s).${job.autoDeleteProjectsFailed ? ` ${job.autoDeleteProjectsFailed} were kept or could not be deleted; see the export result.` : ""}`
     : "";
-  setStatus(`${message}${job.failed ? ` ${job.failed} export(s) failed; check the downloaded errors report and diagnostic log.` : ""}${deletionMessage}${projectDeletionMessage}`, !!(job.failed || job.autoDeleteFailed || job.autoDeleteProjectsFailed));
+  const missing = (job.imageFailures || 0) + (job.fileFailures || 0);
+  const warning = missing ? ' ' + missing + ' image(s) or file(s) could not be saved.' : '';
+  setStatus(`${message}${warning}${job.failed ? ` ${job.failed} export(s) failed; check the downloaded errors report and diagnostic log.` : ""}${deletionMessage}${projectDeletionMessage}`, !!(missing || job.failed || job.autoDeleteFailed || job.autoDeleteProjectsFailed));
   updateActivity([{ label: job.autoDeleteRequested && !job.downloadVerified ? "Automatic deletion skipped because the browser did not confirm the export download." : (job.failed ? `Export completed with ${job.failed} failed conversation(s).` : (job.downloadVerified ? "The browser confirmed the export download." : "Export file generated. Check your browser’s downloads.")) }]);
   offerReview(job.reviewCount || 0);
 }
@@ -590,7 +592,7 @@ async function run(type, optionOverrides = {}) {
     if (r.dotDomExport) text += " Dot export uses messages currently rendered in the view and may be incomplete.";
     if (r.failed) text += r.joplinHistory ? ` ${r.failed} failed; see the downloaded errors report and diagnostic log.` : ` ${r.failed} failed; see _erreurs.txt.`;
     updateFailureLog(r.failureDetails);
-    if (r.imageFailures) text += ` ${r.imageFailures} image(s) could not be downloaded; kept as remote links.`;
+    if (r.imageFailures) text += ` ${r.imageFailures} image(s) could not be saved.`;
     if (r.fileFailures) text += ` ${r.fileFailures} file(s) could not be downloaded.`;
     if (!r.jsonOnly && currentOptions().embeddedMd && !currentOptions().modernEmbeddedMd) text += " Self-contained MIME/Base64 Markdown included.";
     if (Array.isArray(r.autoDeleteResults)) {

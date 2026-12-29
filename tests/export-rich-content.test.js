@@ -187,3 +187,22 @@ test("conversation filenames preserve Unicode scripts and safe path boundaries",
   assert.equal(slug("../🗃️"), "sans-titre");
   assert.equal(slug("a".repeat(59) + "𠮷日"), "a".repeat(59) + "𠮷");
 });
+
+test("metadata adds a fallback without duplicating an existing image", () => {
+  const message = {
+    id: "turn", author: { role: "user" },
+    content: { content_type: "multimodal_text", parts: [{ content_type: "image_asset_pointer", asset_pointer: "file-service://img1" }] },
+    metadata: { attachments: [{ id: "img1", mime_type: "image/webp", url: "https://example.test/one.webp" }] },
+  };
+  const ctx = CGX.createContext();
+  const turns = CGX.buildTurns({ current_node: "turn", mapping: { turn: { message } } }, ctx);
+  assert.equal(ctx.images.length, 1);
+  assert.deepEqual(ctx.images[0].candidates, ["asset:img1", "https://example.test/one.webp"]);
+  assert.equal(turns[0].md.join("").match(/CGXIMG0Z/g).length, 1);
+});
+
+test("long supplementary Unicode titles fit an archive filename with all suffixes", () => {
+  const stem = CGX.safeName({ title: "𠮷".repeat(90) });
+  assert.ok(Buffer.byteLength(stem + "_12345678.modern.joplin.md") <= 255);
+  assert.ok(stem.endsWith("𠮷"));
+});

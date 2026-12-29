@@ -82,7 +82,7 @@ The script packages the extension into an Xcode project with Apple's `safari-web
 4. Choose what to export:
    - **This conversation**: the chat open in the tab. **Download raw JSON** saves its API message tree directly, including available branches; this is unavailable in Dot views.
    - **Choose conversations…**: opens a large window over ChatGPT where you search, filter by date or location, tick conversations (Shift-click selects a range) and export them. After an export, you can choose to delete the exported conversations from ChatGPT, with a separate confirmation. You can send a running job to the background and keep using ChatGPT.
-   - **Entire history**: everything, or only the N most recent conversations. Before it starts, choose whether to automatically delete conversations that export successfully. If enabled, deletion starts after the export files are created and their downloads are started; there is no extra confirmation at the end. The prompt warns that the browser cannot verify that you kept the files. If disabled, you can review the exported conversations and delete them later yourself.
+   - **Entire history**: everything, or only the N most recent conversations. Before it starts, choose whether to automatically delete conversations that export successfully. If enabled, deletion requires browser confirmation of the downloads and a complete export of the requested media for each conversation. There is no extra confirmation at the end. If disabled, you can review the exported conversations and delete them later yourself.
 5. Extra settings are under **Options**; each **i** bubble explains its option.
 
 While an export runs, keep its ChatGPT tab open: the export is built in that tab, so reloading or closing it stops the export (the browser asks for confirmation first). Moving between conversations in that tab is fine. To keep chatting, open ChatGPT in another window. Conversations created during the export are not included, because the list is captured when the export starts.
@@ -188,7 +188,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.66**
+Current version: **0.6.67**
+
+Version **0.6.67** retries transient media failures up to twice, rejects incomplete transfers and keeps missing media visible in history exports. Conversations with missing requested media are excluded from post-export deletion and retried on the next incremental export. Markdown with saved images and JEX now include simple SVG diagrams as local resources. Sandbox paths with spaces and parentheses are preserved.
 
 Version **0.6.66** reads attachment signatures using indexed bytes, validates WebP, preserves versioned sandbox filenames and non-Latin conversation names, and tracks renamed downloads by their unique blob URL. For regression tests, run `node --test` with Node.js 22 or later. These tests use synthetic responses and do not require a ChatGPT account.
 
